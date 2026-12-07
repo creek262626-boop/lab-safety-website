@@ -1,41 +1,24 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { 
-  PackagePlus, PackageMinus, Settings, Download, Users, ShieldAlert, 
+  PackagePlus, Settings, Download, Users, ShieldAlert, 
   CheckCircle, XCircle, Trash2, Database, ArrowRightLeft, LayoutDashboard, 
-  LogOut, FlaskConical, ClipboardList, BarChart3, Lock, Filter, Info, History, AlertTriangle,
-  Menu, X, ChevronDown, ChevronRight, Trophy, Cloud, WifiOff, Globe2, RotateCcw,
-  Search, Edit2, Upload, FileSpreadsheet, User, Bell, Megaphone, Pin
+  LogOut, FlaskConical, ClipboardList, Lock, Filter, Info, History, AlertTriangle,
+  Menu, X, ChevronRight, Cloud, WifiOff, Globe2, RotateCcw,
+  Search, Edit2, Upload, FileSpreadsheet, Bell, Megaphone, MoveRight, Mail
 } from 'lucide-react';
 
 // --- Firebase Imports ---
 import { initializeApp } from "firebase/app";
-import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "firebase/auth";
 /*
- * ⚠️ Firebase 보안 강화 안내 (Firestore Security Rules)
- * Firebase 콘솔 → Firestore → Rules 탭에서 아래 규칙으로 교체하세요:
- *
- * rules_version = '2';
- * service cloud.firestore {
- *   match /databases/{database}/documents {
- *     // 공개 읽기는 허용하되, 쓰기는 인증된 사용자만 허용
- *     match /artifacts/{appId}/public/data/{collection}/{docId} {
- *       allow read: if request.auth != null;  // 익명 인증 포함
- *       allow write: if request.auth != null;
- *     }
- *   }
- * }
- *
- * 위 규칙을 적용하면 Firebase 콘솔에서 발급한 익명 토큰 없이는
- * 직접 URL로 접근해도 데이터 읽기/쓰기가 불가합니다.
- * 추가 강화: Firebase Authentication → 로그인 제공업체에서
- * "익명" 만 활성화하고 나머지는 비활성화하세요.
+ * 🔐 권한 구조 (함께 전달된 firestore.rules 파일을 Firebase 콘솔 → Firestore → 규칙 탭에 붙여넣으세요)
+ *  - 실험실 사용자: 익명 접속. 현황 보기 + 반출입 "신청 등록"만 가능
+ *  - 관리자: Firebase Authentication 의 이메일/비밀번호 계정으로 로그인. 승인·재고 수정 등 모든 작업 가능
+ *  - 실제 권한은 firestore.rules 가 서버에서 검사합니다. 관리자 이메일은 규칙 파일에 적습니다.
  */
-import { getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, onSnapshot, query, writeBatch, runTransaction, getDoc, deleteField, getDocs, where, orderBy, limit, enableMultiTabIndexedDbPersistence } from "firebase/firestore";
+import { getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc, onSnapshot, query, writeBatch, runTransaction, getDoc, deleteField, getDocs, where, orderBy, limit, enableMultiTabIndexedDbPersistence } from "firebase/firestore";
 
-// 🔴 [보안 주의] Firebase 설정값이 클라이언트 번들에 포함됩니다.
-// - Firebase API 키 자체는 공개 설계이나, Firestore Security Rules를 반드시 적용하세요.
-// - webpack/Vite 등 번들러 환경에서는 .env 파일로 분리할 수 있습니다.
-// - Firebase 콘솔 → Firestore → Rules 탭에서 파일 상단 주석의 Rules를 적용하세요.
+// Firebase 웹 설정값은 공개되어도 되는 값입니다. 데이터 보호는 firestore.rules 가 담당합니다.
 const firebaseConfig = {
   apiKey: "AIzaSyDzBq5nl4P-KTISJOMDnqjcz9-4Bk3QbAU",
   authDomain: "metanol-c3990.firebaseapp.com",
@@ -66,14 +49,205 @@ const getDateDaysAgoString = (days) => {
   return `${yyyy}-${mm}-${dd}`;
 };
 
-const HISTORY_DEFAULT_LOOKBACK_DAYS = 90;
-const HISTORY_DEFAULT_LIMIT = 200;
+const HISTORY_DEFAULT_LOOKBACK_DAYS = 30; // 기록 화면 기본 조회 기간 (길수록 읽기 횟수 증가)
+const HISTORY_DEFAULT_LIMIT = 1000;
 const REQUESTS_RECENT_LOOKBACK_DAYS = 30;
 const REQUESTS_RECENT_LIMIT = 250;
 const REQUESTS_CACHE_TTL_MS = 60 * 1000;
 const HISTORY_CACHE_TTL_MS = 60 * 1000;
+const NOTICES_PUBLIC_LIMIT = 10;   // 로그인 화면에서 읽는 최근 공지 수
+const NOTICES_ADMIN_LIMIT = 50;    // 공지 관리 화면에서 읽는 공지 수
+const MY_LAB_REQUESTS_LIMIT = 60;  // 연구원 신청 현황에서 읽는 최근 신청 수
 
-const normalizeName = (name) => String(name || '').trim();
+
+// ──────────────────────────────────────────────────────────
+// 수량 헬퍼: 소수점 오차 제거 · 단위 환산 · 병/캔 표시
+// ──────────────────────────────────────────────────────────
+const QTY_DECIMALS = 3;
+// 0.1 + 0.2 = 0.30000000000000004 같은 오차를 저장 전에 제거 (소수 셋째 자리)
+const roundQty = (value) => {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0;
+    const factor = 10 ** QTY_DECIMALS;
+    const rounded = Math.round((num + Math.sign(num) * Number.EPSILON) * factor) / factor;
+    return Object.is(rounded, -0) ? 0 : rounded;
+};
+// 화면 표시용: 불필요한 0 없이 (예: 4 → "4", 0.5 → "0.5", 1234.5 → "1,234.5")
+const formatQty = (value) => roundQty(value).toLocaleString('ko-KR', { maximumFractionDigits: QTY_DECIMALS });
+
+// 단위 → 기준 단위(L 또는 kg)와 환산 배율
+const UNIT_INFO = {
+    'l': { base: 'L', factor: 1 },
+    'ml': { base: 'L', factor: 0.001 },
+    'kg': { base: 'kg', factor: 1 },
+    'g': { base: 'kg', factor: 0.001 },
+};
+const getUnitInfo = (unit) => UNIT_INFO[String(unit || 'L').trim().toLowerCase()] || { base: String(unit || 'L').trim() || 'L', factor: 1 };
+const toBaseAmount = (amount, unit) => roundQty(Number(amount || 0) * getUnitInfo(unit).factor);
+const QTY_UNITS = ['L', 'mL', 'kg', 'g'];
+
+// 품목 목록을 기준 단위별로 합산 → { L: 12.5, kg: 3 }
+const sumByBaseUnit = (items) => items.reduce((acc, item) => {
+    const { base, factor } = getUnitInfo(item.unit);
+    acc[base] = roundQty((acc[base] || 0) + Number(item.amount || 0) * factor);
+    return acc;
+}, {});
+const formatUnitTotals = (totals) => {
+    const parts = Object.entries(totals).filter(([, v]) => v > 0).map(([unit, v]) => `${formatQty(v)}${unit}`);
+    return parts.length > 0 ? parts.join(' · ') : '0L';
+};
+
+// 병/캔 수는 저장값 대신 항상 "수량 ÷ 1개 용량"으로 계산 (예: 8.5L, 4L병 → "2병 + 0.5L")
+const getBottleBreakdown = (amount, bottleSize) => {
+    const size = Number(bottleSize);
+    const total = roundQty(amount);
+    if (!(size > 0) || !(total > 0)) return null;
+    const full = Math.floor(roundQty(total / size) + 1e-9);
+    const remainder = roundQty(total - full * size);
+    return { full, remainder: remainder > 0 ? remainder : 0 };
+};
+const formatBottleText = (amount, unit, bottleSize, bottleUnit) => {
+    const breakdown = getBottleBreakdown(amount, bottleSize);
+    if (!breakdown || !bottleUnit) return '';
+    const u = unit || 'L';
+    if (breakdown.full === 0) return `${formatQty(breakdown.remainder)}${u} (1${bottleUnit} 미만)`;
+    return breakdown.remainder > 0
+        ? `${breakdown.full}${bottleUnit} + ${formatQty(breakdown.remainder)}${u}`
+        : `${breakdown.full}${bottleUnit}`;
+};
+
+// ──────────────────────────────────────────────────────────
+// 저장소 운영시간 + 캘린더 알림(.ics) 만들기
+//  ▶ 운영시간이 바뀌면 아래 STORAGE_HOURS 만 고치면 됩니다.
+// ──────────────────────────────────────────────────────────
+const STORAGE_HOURS = {
+    '제1과학기술관': { room: '116호', monWedFri: ['13:30', '13:40'], tueThu: ['11:00', '11:10'] },
+    '제1공학관': { room: '131호', monWedFri: ['13:45', '13:55'], tueThu: ['11:15', '11:25'] },
+    '동물실험동': { room: '116호', monWedFri: ['14:00', '14:10'], tueThu: ['11:30', '11:40'] },
+};
+const CALENDAR_ALARM_MINUTES = 10; // 캘린더 알림: 운영 시작 몇 분 전
+
+const WEEKDAY_KO = ['일', '월', '화', '수', '목', '금', '토'];
+// 해당 날짜의 저장소 운영시간 → { start, end, room, weekday } / 운영하지 않는 날이면 null
+const getStorageHours = (storage, dateStr) => {
+    const info = STORAGE_HOURS[storage];
+    if (!info || !/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return null;
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const day = new Date(y, m - 1, d).getDay();
+    const slot = [1, 3, 5].includes(day) ? info.monWedFri : [2, 4].includes(day) ? info.tueThu : null;
+    if (!slot) return null;
+    return { start: slot[0], end: slot[1], room: info.room, weekday: WEEKDAY_KO[day] };
+};
+const formatDateWithWeekday = (dateStr) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return dateStr || '-';
+    const [y, m, d] = dateStr.split('-').map(Number);
+    return `${m}/${d}(${WEEKDAY_KO[new Date(y, m - 1, d).getDay()]})`;
+};
+
+// 한국 시간(KST, UTC+9) 날짜·시각 → 캘린더용 UTC 문자열 (예: 20261208T021500Z)
+const toIcsUtc = (dateStr, time) => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const [hh, mm] = time.split(':').map(Number);
+    return new Date(Date.UTC(y, m - 1, d, hh - 9, mm)).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+};
+const icsEscape = (text) => String(text || '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+
+// 같은 날·같은 저장소 신청을 한 일정으로 묶음 → [{ date, storage, hours, lines }]
+const groupCalendarEvents = (items) => {
+    const groups = new Map();
+    items.forEach((item) => {
+        const hours = getStorageHours(item.storage, item.actionDate);
+        if (!hours) return;
+        const key = `${item.actionDate}_${item.storage}`;
+        if (!groups.has(key)) groups.set(key, { date: item.actionDate, storage: item.storage, labName: item.labName, hours, lines: [] });
+        groups.get(key).lines.push(`${item.type === 'OUT' ? '반출' : '반입'} ${item.chemicalName} ${item.amountText || ''}`.trim());
+    });
+    return [...groups.values()].sort((a, b) => a.date.localeCompare(b.date));
+};
+
+const buildIcsCalendar = (events) => {
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const body = events.map((ev, index) => {
+        const title = `위험물 저장소 ${ev.lines.some(l => l.startsWith('반출')) && ev.lines.some(l => l.startsWith('반입')) ? '반출입' : ev.lines[0].startsWith('반출') ? '반출' : '반입'} (${ev.storage} ${ev.hours.room})`;
+        const description = [`운영시간 ${ev.hours.start}~${ev.hours.end}`, ev.labName ? `실험실: ${ev.labName}` : '', ...ev.lines].filter(Boolean).join('\n');
+        return [
+            'BEGIN:VEVENT',
+            `UID:hazmat-${ev.date}-${index}-${Date.now()}@hazmat-storage`,
+            `DTSTAMP:${stamp}`,
+            `DTSTART:${toIcsUtc(ev.date, ev.hours.start)}`,
+            `DTEND:${toIcsUtc(ev.date, ev.hours.end)}`,
+            `SUMMARY:${icsEscape(title)}`,
+            `LOCATION:${icsEscape(`${ev.storage} ${ev.hours.room}`)}`,
+            `DESCRIPTION:${icsEscape(description)}`,
+            'BEGIN:VALARM',
+            'ACTION:DISPLAY',
+            `DESCRIPTION:${icsEscape(`${CALENDAR_ALARM_MINUTES}분 후 ${ev.storage} 저장소 운영 시작 (${ev.hours.start}~${ev.hours.end})`)}`,
+            `TRIGGER:-PT${CALENDAR_ALARM_MINUTES}M`,
+            'END:VALARM',
+            'END:VEVENT',
+        ].join('\r\n');
+    });
+    return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Hazmat Storage//KO', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', ...body, 'END:VCALENDAR'].join('\r\n');
+};
+
+// 캘린더 파일 내려받기 (아이폰은 바로 '캘린더에 추가' 화면이 뜨도록 처리)
+const downloadIcsFile = (events) => {
+    if (!events || events.length === 0) return;
+    const ics = buildIcsCalendar(events);
+    const isIOS = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+    if (isIOS) {
+        window.location.href = `data:text/calendar;charset=utf-8,${encodeURIComponent(ics)}`;
+        return;
+    }
+    const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `저장소_방문_${events[0].date}.ics`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+// 구글 캘린더 웹으로 바로 추가 (구글 계정을 쓰는 사람용)
+const buildGoogleCalendarUrl = (ev) => {
+    const title = `위험물 저장소 방문 (${ev.storage} ${ev.hours.room})`;
+    const params = new URLSearchParams({
+        action: 'TEMPLATE',
+        text: title,
+        dates: `${toIcsUtc(ev.date, ev.hours.start)}/${toIcsUtc(ev.date, ev.hours.end)}`,
+        details: [`운영시간 ${ev.hours.start}~${ev.hours.end}`, ev.labName ? `실험실: ${ev.labName}` : '', ...ev.lines].filter(Boolean).join('\n'),
+        location: `${ev.storage} ${ev.hours.room}`,
+    });
+    return `https://calendar.google.com/calendar/render?${params.toString()}`;
+};
+
+const HISTORY_TYPE_META = {
+    IN: { label: '반입', className: 'bg-emerald-100 text-emerald-700' },
+    OUT: { label: '반출', className: 'bg-rose-100 text-rose-700' },
+    MOVE: { label: '선반 이동', className: 'bg-violet-100 text-violet-700' },
+    ADJUST: { label: '재고 보정', className: 'bg-amber-100 text-amber-700' },
+};
+const getHistoryTypeMeta = (type) => HISTORY_TYPE_META[type] || { label: type || '-', className: 'bg-slate-100 text-slate-600' };
+
+const STORAGE_NAMES = ['제1공학관', '제1과학기술관', '동물실험동'];
+const CHEM_TYPE_OPTIONS = ['1석유류(비)', '1석유류(수)', '알코올류', '2석유류(비)', '2석유류(수)', '3석유류(비)', '3석유류(수)', '4석유류', '동식물유', '특수인화물', '산화성액체', '유독물질', '해당없음', '미지정'];
+
+const REQUEST_STATUS_META = {
+    PENDING: { label: '대기중', className: 'bg-amber-100 text-amber-700' },
+    APPROVED: { label: '승인됨', className: 'bg-blue-100 text-blue-700' },
+    REJECTED: { label: '반려됨', className: 'bg-rose-100 text-rose-700' },
+};
+const StatusBadge = ({ status }) => {
+    const meta = REQUEST_STATUS_META[status];
+    if (!meta) return null;
+    return <span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-bold ${meta.className}`}>{meta.label}</span>;
+};
+const TypeBadge = ({ type }) => {
+    const meta = getHistoryTypeMeta(type);
+    return <span className={`inline-flex px-2 py-0.5 rounded-md text-xs font-bold whitespace-nowrap ${meta.className}`}>{meta.label}</span>;
+};
 
 const QUICK_CHEMICAL_BUTTONS = [
     { label: 'Acetone (아세톤)', names: ['Acetone', '아세톤'] },
@@ -221,7 +395,7 @@ const getRequestedAllocations = (req) => {
 
 const getRequestShelfDisplay = (req) => {
     if (Array.isArray(req?.shelfAllocations) && req.shelfAllocations.length > 0) {
-        return req.shelfAllocations.map(item => `${item.shelf}(${item.amount}${req.unit || 'L'})`).join(', ');
+        return req.shelfAllocations.map(item => `${item.shelf}(${formatQty(item.amount)}${req.unit || 'L'})`).join(', ');
     }
     return req?.shelf || '미지정';
 };
@@ -461,18 +635,13 @@ const formatAdminDateTime = (value) => {
     });
 };
 
-// 병/캔 단위 표시 헬퍼 (연구원용)
-const formatBottleDisplay = (amount, unit, bottleSize, bottleUnit, bottleCount, isAdmin = false) => {
-    // 관리자는 항상 리터/원본 단위로 표시
-    if (isAdmin) return `${amount}${unit || 'L'}`;
-    // 병/캔 정보가 있을 때 연구자용 표시
-    if (bottleSize > 0 && bottleUnit) {
-        const cnt = (bottleCount && Number(bottleCount) > 0)
-            ? Number(bottleCount)
-            : Math.round(Number(amount) / bottleSize);
-        if (cnt > 0) return `${cnt}${bottleUnit}(${amount}${unit && unit !== 'L' ? unit : 'L'})`;
-    }
-    return `${amount}${unit || 'L'}`;
+// 수량 표시 헬퍼: "8.5L" 또는 병/캔 정보가 있으면 "8.5L (2병 + 0.5L)"
+// ※ 예전에는 저장된 bottleCount(입고 당시 병 수)를 우선 표시해서, 추가 반입·반출 후 병 수가 실제와 달라지는 문제가 있었습니다.
+const formatBottleDisplay = (amount, unit, bottleSize, bottleUnit, _bottleCount, isAdmin = false) => {
+    const qtyText = `${formatQty(amount)}${unit || 'L'}`;
+    if (isAdmin) return qtyText;
+    const bottleText = formatBottleText(amount, unit, bottleSize, bottleUnit);
+    return bottleText ? `${qtyText} (${bottleText})` : qtyText;
 };
 
 const downloadCSV = (content, filename) => {
@@ -501,7 +670,7 @@ const csvEscapeExcelText = (value) => {
 
 const csvEscapeNumber = (value) => {
     const num = Number(value);
-    return Number.isFinite(num) ? String(num) : '';
+    return Number.isFinite(num) ? String(roundQty(num)) : '';
 };
 
 const EXPLANATION_COPY = {
@@ -595,22 +764,6 @@ const parseFileToRows = (file) => {
   });
 };
 
-// --- 위험물 지정수량 기준 ---
-const DESIGNATED_QTY = {
-    '특수인화물': 50,
-    '1석유류(비)': 200,
-    '1석유류(수)': 400,
-    '알코올류': 400,
-    '2석유류(비)': 1000,
-    '2석유류(수)': 2000,
-    '3석유류(비)': 2000,
-    '3석유류(수)': 4000,
-    '4석유류': 6000,
-    '동식물유': 10000,
-    '유독물질': 0,
-    '해당없음': 0
-};
-
 // --- 허가량 데이터 ---
 const LICENSED_SPECS = {
     '제1과학기술관': {
@@ -644,120 +797,6 @@ const SEED_MANUFACTURERS = [
 ];
 
 
-// ──────────────────────────────────────────────────────────
-// 자필 서명 패드 컴포넌트
-// ──────────────────────────────────────────────────────────
-const SignaturePad = ({ onSave, onClear, resetKey }) => {
-  const canvasRef = useRef(null);
-  const isDrawingRef = useRef(false);
-  const lastPosRef = useRef({ x: 0, y: 0 });
-
-  const clearCanvas = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    onClear();
-  }, [onClear]);
-
-  // resetKey 변경 시 캔버스 초기화
-  useEffect(() => {
-    clearCanvas();
-  }, [resetKey, clearCanvas]); // ✅ clearCanvas를 의존성 배열에 추가 (lint 경고 해소)
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 3;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    const getPos = (e) => {
-      const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-      const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-      return {
-        x: (clientX - rect.left) * scaleX,
-        y: (clientY - rect.top) * scaleY,
-      };
-    };
-
-    const startDraw = (e) => {
-      e.preventDefault();
-      isDrawingRef.current = true;
-      const pos = getPos(e);
-      lastPosRef.current = pos;
-      ctx.beginPath();
-      ctx.moveTo(pos.x, pos.y);
-    };
-
-    const draw = (e) => {
-      e.preventDefault();
-      if (!isDrawingRef.current) return;
-      const pos = getPos(e);
-      ctx.lineTo(pos.x, pos.y);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(pos.x, pos.y);
-      lastPosRef.current = pos;
-    };
-
-    const endDraw = (e) => {
-      if (!isDrawingRef.current) return;
-      isDrawingRef.current = false;
-      onSave(canvas.toDataURL('image/png'));
-    };
-
-    canvas.addEventListener('mousedown', startDraw);
-    canvas.addEventListener('mousemove', draw);
-    canvas.addEventListener('mouseup', endDraw);
-    canvas.addEventListener('mouseleave', endDraw);
-    canvas.addEventListener('touchstart', startDraw, { passive: false });
-    canvas.addEventListener('touchmove', draw, { passive: false });
-    canvas.addEventListener('touchend', endDraw);
-
-    return () => {
-      canvas.removeEventListener('mousedown', startDraw);
-      canvas.removeEventListener('mousemove', draw);
-      canvas.removeEventListener('mouseup', endDraw);
-      canvas.removeEventListener('mouseleave', endDraw);
-      canvas.removeEventListener('touchstart', startDraw);
-      canvas.removeEventListener('touchmove', draw);
-      canvas.removeEventListener('touchend', endDraw);
-    };
-  }, [onSave, onClear]);
-
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="relative border-2 border-dashed border-slate-300 rounded-xl bg-white shadow-inner overflow-hidden">
-        <canvas
-          ref={canvasRef}
-          width={600}
-          height={140}
-          className="w-full touch-none block"
-          style={{ cursor: 'crosshair', display: 'block', backgroundColor: '#ffffff' }}
-        />
-        <div className="absolute inset-0 flex items-center justify-center pointer-events-none select-none">
-          <span className="text-slate-400 text-sm font-medium">이 곳에 서명하세요 ✍️</span>
-        </div>
-      </div>
-      <div className="flex justify-end">
-        <button
-          type="button"
-          onClick={clearCanvas}
-          className="text-xs text-red-400 hover:text-red-600 flex items-center gap-1 transition"
-        >
-          <span>↺</span> 서명 초기화
-        </button>
-      </div>
-    </div>
-  );
-};
-
 export default function App() {
   // --- States ---
   const [firebaseInitialized, setFirebaseInitialized] = useState(false);
@@ -766,11 +805,18 @@ export default function App() {
   const [db, setDb] = useState(null);
   const [auth, setAuth] = useState(null);
   const [user, setUser] = useState(null);
+  // Firestore 경로 헬퍼: artifacts/{appId}/public/data/{컬렉션}
+  const colRef = (name) => collection(db, 'artifacts', appId, 'public', 'data', name);
+  const docRef = (name, id) => doc(db, 'artifacts', appId, 'public', 'data', name, id);
 
   const [currentUser, setCurrentUser] = useState(null); 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [passwordInput, setPasswordInput] = useState('');
+  const [adminEmailInput, setAdminEmailInput] = useState(() => {
+    try { return window.localStorage.getItem('hazmat_admin_email') || ''; } catch { return ''; }
+  });
+  const [isAdminLoggingIn, setIsAdminLoggingIn] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [modal, setModal] = useState({ isOpen: false, type: 'info', title: '', message: '', onConfirm: null });
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -783,7 +829,6 @@ export default function App() {
   const [history, setHistory] = useState([]);
 
   const [historyFilter, setHistoryFilter] = useState({ startDate: getDateDaysAgoString(HISTORY_DEFAULT_LOOKBACK_DAYS), endDate: '', storage: 'All', type: 'All' });
-  const [selectedChemDetail, setSelectedChemDetail] = useState(null); 
   const [selectedLabDetail, setSelectedLabDetail] = useState(null); 
   const [masterSubTab, setMasterSubTab] = useState('labs'); 
   const [dashboardTab, setDashboardTab] = useState('제1과학기술관');
@@ -794,13 +839,25 @@ export default function App() {
   const [newManufacturer, setNewManufacturer] = useState('');
 
   const [requestForm, setRequestForm] = useState({ type: 'IN', actionDate: getTodayString(), labName: '', storage: '', ext: '', chemicalName: '', amount: '', unit: 'L', manufacturer: '', bottleSize: 0, bottleUnit: '', bottleCount: '', directSize: '', directUnit: '병', directCount: '' });
-  const [expandedStats, setExpandedStats] = useState({});
+  // ── 내 실험실 기억하기: 로그인 없이 "이 기기(브라우저)"에 마지막으로 고른 저장소·실험실을 저장 ──
+  const MY_LAB_STORAGE_KEY = 'hazmat_my_lab';
+  const [myLab, setMyLab] = useState(() => {
+    try {
+      const saved = JSON.parse(window.localStorage.getItem('hazmat_my_lab') || 'null');
+      return saved && saved.storage && saved.labName ? { storage: String(saved.storage), labName: String(saved.labName) } : null;
+    } catch { return null; }
+  });
+  const saveMyLab = useCallback((storage, labName) => {
+    const next = storage && labName ? { storage, labName } : null;
+    setMyLab(next);
+    try {
+      if (next) window.localStorage.setItem(MY_LAB_STORAGE_KEY, JSON.stringify(next));
+      else window.localStorage.removeItem(MY_LAB_STORAGE_KEY);
+    } catch { /* 저장 실패(시크릿 모드 등)는 무시 */ }
+  }, []);
   const [isChemDropdownOpen, setIsChemDropdownOpen] = useState(false);
   const [isEditChemDropdownOpen, setIsEditChemDropdownOpen] = useState(false);
   const [editingRequest, setEditingRequest] = useState(null); // 승인화면 편집 모달용
-  const [bulkImportModal, setBulkImportModal] = useState(false); // 반출입 일괄 등록 모달
-  const [bulkImportRows, setBulkImportRows] = useState([]); // 파싱된 일괄 등록 행
-  const [bulkImportErrors, setBulkImportErrors] = useState([]); // 유효성 검사 오류
 
   // ── 공지사항 상태 ──
   const [notices, setNotices] = useState([]);
@@ -819,6 +876,8 @@ export default function App() {
   const [invEditModal, setInvEditModal] = useState(null); // 재고 병/캔 단위 편집 모달
   const [inventoryEditModal, setInventoryEditModal] = useState(null); // 재고 기본 정보 수정 모달
   const [inventoryAdjustModal, setInventoryAdjustModal] = useState(null); // 재고 불일치 즉시 보정 모달
+  const [shelfMoveModal, setShelfMoveModal] = useState(null); // 선반 이동 모달
+  const [recentSubmissions, setRecentSubmissions] = useState([]); // 이번 접속에서 방금 신청한 내역 (캘린더 추가용)
   const [invExportIncludeSummary, setInvExportIncludeSummary] = useState(true); // CSV 요약 포함 여부
   // ✅ 물질명 검색 debounce: 매 키 입력마다 전체 배열 순회를 방지
   const [chemNameDebounced, setChemNameDebounced] = useState('');
@@ -844,14 +903,13 @@ export default function App() {
     const shouldLockScroll = Boolean(
       inventoryEditModal ||
       inventoryAdjustModal ||
+      shelfMoveModal ||
       invEditModal ||
       selectedLabDetail ||
       editingRequest ||
       modal.isOpen ||
       showPasswordModal ||
-      bulkImportModal ||
-      masterAddModal.isOpen ||
-      selectedChemDetail
+      masterAddModal.isOpen
     );
     if (!shouldLockScroll) return undefined;
 
@@ -860,11 +918,11 @@ export default function App() {
     return () => {
       document.body.style.overflow = prevOverflow;
     };
-  }, [bulkImportModal, editingRequest, invEditModal, inventoryAdjustModal, inventoryEditModal, masterAddModal.isOpen, modal.isOpen, selectedChemDetail, selectedLabDetail, showPasswordModal]);
+  }, [editingRequest, invEditModal, inventoryAdjustModal, inventoryEditModal, masterAddModal.isOpen, modal.isOpen, selectedLabDetail, shelfMoveModal, showPasswordModal]);
 
   const stripSensitiveRequestFields = useCallback((item) => {
     if (!item) return item;
-    const { signature, requestorName, ...rest } = item;
+    const { signature: _signature, requestorName: _requestorName, ...rest } = item;
     return rest;
   }, []);
 
@@ -966,7 +1024,7 @@ export default function App() {
     if (!originalReqId || isDemoMode || !db || !user) return [...ids];
 
     const snapshot = await getDocs(query(
-      collection(db, 'artifacts', appId, 'public', 'data', 'history'),
+      colRef('history'),
       where('originalReqId', '==', originalReqId)
     ));
     snapshot.docs.forEach((docSnap) => ids.add(docSnap.id));
@@ -986,7 +1044,8 @@ export default function App() {
   }, [inventory]);
 
   const cleanupLegacyPersonalFields = useCallback(async (collectionName, items) => {
-    if (isDemoMode || !db || !user) return;
+    // 데이터 정리(쓰기)는 관리자 권한이 필요하므로 관리자 로그인 상태에서만 실행
+    if (isDemoMode || !db || !user || currentUser !== 'admin') return;
 
     const cleanupState = legacyCleanupRef.current[collectionName];
     if (cleanupState === 'running' || cleanupState === 'done') return;
@@ -1002,8 +1061,8 @@ export default function App() {
       for (let i = 0; i < targets.length; i += 400) {
         const batch = writeBatch(db);
         targets.slice(i, i + 400).forEach((item) => {
-          const docRef = doc(db, 'artifacts', appId, 'public', 'data', collectionName, item.id);
-          batch.update(docRef, { signature: deleteField(), requestorName: deleteField() });
+          const targetDocRef = docRef(collectionName, item.id);
+          batch.update(targetDocRef, { signature: deleteField(), requestorName: deleteField() });
         });
         await batch.commit();
       }
@@ -1014,7 +1073,7 @@ export default function App() {
     }
 
     legacyCleanupRef.current[collectionName] = 'done';
-  }, [appId, db, isDemoMode, user]);
+  }, [appId, currentUser, db, isDemoMode, user]);
 
   // --- 1. Firebase Setup ---
   useEffect(() => {
@@ -1046,19 +1105,21 @@ export default function App() {
         setAuth(authInstance);
         setDb(dbInstance);
 
-        signInAnonymously(authInstance)
-            .then(() => console.log("✅ Firebase 연결 성공"))
-            .catch((error) => {
-                console.warn("⚠️ 서버 연결 실패 (데모 모드 실행):", error.code);
-                startDemoMode();
-            });
-
+        // 로그인된 계정이 없으면(첫 접속 · 관리자 로그아웃 직후) 익명 계정으로 자동 접속
         const unsubscribe = onAuthStateChanged(authInstance, (u) => {
             if (u) {
                 setUser(u);
                 setFirebaseInitialized(true);
                 setIsDemoMode(false);
+                return;
             }
+            setUser(null);
+            signInAnonymously(authInstance)
+                .then(() => console.log("✅ Firebase 연결 성공"))
+                .catch((error) => {
+                    console.warn("⚠️ 서버 연결 실패 (데모 모드 실행):", error.code);
+                    startDemoMode();
+                });
         });
         return () => unsubscribe();
     } catch (error) {
@@ -1095,7 +1156,9 @@ export default function App() {
     if (Number.isNaN(date.getTime())) return '-';
     return date.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }, []);
-  const sortNoticeItems = useCallback((items) => [...items].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)), []);
+  // ✅ 같은 id 공지는 한 번만 (실시간 연결과 저장 직후 화면 반영이 겹쳐 2개로 보이던 버그 수정)
+  const sortNoticeItems = useCallback((items) => [...new Map(items.filter(Boolean).map(item => [String(item.id), item])).values()]
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)), []);
   const sortLabsByName = useCallback((items) => [...items].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'ko', { numeric: true })), []);
   const sortChemicalsByName = useCallback((items) => [...items].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'ko', { numeric: true })), []);
   const normalizeManufacturerItems = useCallback((items) => items
@@ -1107,10 +1170,9 @@ export default function App() {
     if (isDemoMode || !user || !db || networkState === 'offline') return;
     if (noticesLoadedRef.current && !force) return;
     try {
-      const noticesRef = collection(db, 'artifacts', appId, 'public', 'data', 'notices');
-      const snapshot = await getDocs(noticesRef);
-      const data = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
-      setNotices(sortNoticeItems(data));
+      // 로그인 화면에는 최근 공지만 필요하므로 최신 N건만 읽음 (공지가 쌓여도 읽기 횟수 일정)
+      const snapshot = await getDocs(query(colRef('notices'), orderBy('createdAt', 'desc'), limit(NOTICES_PUBLIC_LIMIT)));
+      setNotices(sortNoticeItems(snapshot.docs.map(d => ({ ...d.data(), id: d.id }))));
       noticesLoadedRef.current = true;
       markDataSynced();
     } catch (error) {
@@ -1118,18 +1180,38 @@ export default function App() {
     }
   }, [appId, db, isDemoMode, markDataSynced, networkState, sortNoticeItems, user]);
 
+  // ──────────────────────────────────────────────────────────
+  // 기초 데이터(실험실·물질·제조사) 캐시
+  //  - 기초 데이터는 거의 바뀌지 않으므로 기기에 저장해 두고, 'meta/master' 문서의 version 이
+  //    바뀌었을 때만 서버에서 다시 읽습니다. → 접속할 때마다 수백 건 읽던 것이 1건으로 줄어듦
+  //  - 관리자가 기초 데이터를 바꾸면 bumpMasterVersion() 으로 version 을 갱신합니다.
+  // ──────────────────────────────────────────────────────────
+  const masterCacheKey = `hazmat_master_cache_${appId}`;
+  const applyMasterData = useCallback(({ labs: labsData = [], chemicals: chemicalsData = [], manufacturers: manufacturersData = [] }) => {
+    setLabs(sortLabsByName(labsData));
+    setChemicals(sortChemicalsByName(chemicalsData));
+    setManufacturers(normalizeManufacturerItems(manufacturersData));
+  }, [normalizeManufacturerItems, sortChemicalsByName, sortLabsByName]);
+
+  const bumpMasterVersion = useCallback(async () => {
+    if (isDemoMode || !db) return;
+    try {
+      await setDoc(docRef('meta', 'master'), { version: Date.now() });
+      window.localStorage.removeItem(masterCacheKey);
+    } catch (error) {
+      console.error('기초 데이터 버전 갱신 실패', error);
+    }
+  }, [appId, db, isDemoMode, masterCacheKey]);
+
   const loadStaticReferenceData = useCallback(async ({ force = false } = {}) => {
     if (isDemoMode || !user || !db || !currentUser || networkState === 'offline') return;
     if (staticDataLoadedRef.current && !force) return;
 
-    const labsRef = collection(db, 'artifacts', appId, 'public', 'data', 'labs');
-    const chemsRef = collection(db, 'artifacts', appId, 'public', 'data', 'chemicals');
-    const manufRef = collection(db, 'artifacts', appId, 'public', 'data', 'manufacturers');
-
-    const readCollectionOnce = async (ref, seedData = []) => {
+    const readCollectionOnce = async (name, seedData = []) => {
+      const ref = colRef(name);
       let snapshot = await getDocs(ref);
       let data = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
-      if (data.length === 0 && seedData.length > 0 && !snapshot.metadata.fromCache) {
+      if (currentUser === 'admin' && data.length === 0 && seedData.length > 0 && !snapshot.metadata.fromCache) {
         const batch = writeBatch(db);
         seedData.forEach(item => batch.set(doc(ref), item));
         await batch.commit();
@@ -1140,21 +1222,52 @@ export default function App() {
     };
 
     try {
-      const [labsData, chemicalsData, manufacturersData] = await Promise.all([
-        readCollectionOnce(labsRef, SEED_LABS),
-        readCollectionOnce(chemsRef, SEED_CHEMICALS),
-        readCollectionOnce(manufRef, SEED_MANUFACTURERS),
-      ]);
+      // 1) 서버의 기초 데이터 버전 확인 (읽기 1건)
+      let remoteVersion = null;
+      try {
+        const metaSnap = await getDoc(docRef('meta', 'master'));
+        remoteVersion = metaSnap.exists() ? metaSnap.data()?.version || null : null;
+      } catch (error) {
+        console.warn('기초 데이터 버전 확인 실패 (전체 다시 읽기)', error?.code);
+      }
 
-      setLabs(sortLabsByName(labsData));
-      setChemicals(sortChemicalsByName(chemicalsData));
-      setManufacturers(normalizeManufacturerItems(manufacturersData));
+      // 2) 기기에 저장된 데이터가 같은 버전이면 그대로 사용 (추가 읽기 없음)
+      if (!force && remoteVersion) {
+        try {
+          const cached = JSON.parse(window.localStorage.getItem(masterCacheKey) || 'null');
+          if (cached && cached.version === remoteVersion && Array.isArray(cached.labs)) {
+            applyMasterData(cached);
+            staticDataLoadedRef.current = true;
+            markDataSynced();
+            return;
+          }
+        } catch { /* 캐시가 깨졌으면 아래에서 새로 읽음 */ }
+      }
+
+      // 3) 서버에서 새로 읽기
+      const [labsData, chemicalsData, manufacturersData] = await Promise.all([
+        readCollectionOnce('labs', SEED_LABS),
+        readCollectionOnce('chemicals', SEED_CHEMICALS),
+        readCollectionOnce('manufacturers', SEED_MANUFACTURERS),
+      ]);
+      const loaded = { labs: labsData, chemicals: chemicalsData, manufacturers: manufacturersData };
+      applyMasterData(loaded);
+
+      // 버전 문서가 아직 없으면 관리자가 처음 접속할 때 만들어 둠
+      let versionToCache = remoteVersion;
+      if (!versionToCache && currentUser === 'admin') {
+        versionToCache = Date.now();
+        try { await setDoc(docRef('meta', 'master'), { version: versionToCache }); } catch (error) { versionToCache = null; console.warn('버전 문서 생성 실패', error?.code); }
+      }
+      if (versionToCache) {
+        try { window.localStorage.setItem(masterCacheKey, JSON.stringify({ version: versionToCache, ...loaded })); } catch { /* 저장 공간 부족 등은 무시 */ }
+      }
       staticDataLoadedRef.current = true;
       markDataSynced();
     } catch (error) {
       console.error('기초 데이터 1회 로드 실패', error);
     }
-  }, [appId, currentUser, db, isDemoMode, markDataSynced, networkState, normalizeManufacturerItems, sortChemicalsByName, sortLabsByName, user]);
+  }, [appId, applyMasterData, currentUser, db, isDemoMode, markDataSynced, masterCacheKey, networkState, user]);
 
   const mergeAndSortRequests = useCallback((groups) => {
     const merged = new Map();
@@ -1168,34 +1281,55 @@ export default function App() {
   const loadRequestsOnce = useCallback(async ({ force = false, includeRecent = true } = {}) => {
     if (isDemoMode || !user || !db || !currentUser || networkState === 'offline') return;
 
-    const scope = `${currentUser}:requests:${REQUESTS_RECENT_LOOKBACK_DAYS}:${includeRecent ? 'recent' : 'pendingOnly'}`;
+    const labScope = currentUser === 'user' ? (myLab ? `${myLab.storage}|${myLab.labName}` : '') : '';
+    if (currentUser === 'user' && !labScope) {
+      setRequests([]);
+      return;
+    }
+    const scope = `${currentUser}:${labScope}:requests:${includeRecent ? 'recent' : 'pendingOnly'}`;
     if (!force && requestFetchMetaRef.current.scope === scope && (Date.now() - requestFetchMetaRef.current.fetchedAt) < REQUESTS_CACHE_TTL_MS) return;
 
     setIsRequestsLoading(true);
     try {
-      const reqRef = collection(db, 'artifacts', appId, 'public', 'data', 'requests');
-      const pendingSnapshotPromise = getDocs(query(reqRef, where('status', '==', 'PENDING')));
-      let pendingData = [];
-      let recentData = [];
+      const reqRef = colRef('requests');
+      const toRows = (snapshot) => snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
 
-      if (includeRecent) {
+      if (currentUser === 'user') {
+        // 연구원: 내 실험실 신청만 조회 (전체 실험실 신청을 읽지 않음)
         const recentCutoff = Date.now() - (REQUESTS_RECENT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
-        const [pendingSnapshot, recentSnapshot] = await Promise.all([
-          pendingSnapshotPromise,
-          getDocs(query(reqRef, where('createdAt', '>=', recentCutoff), orderBy('createdAt', 'desc'), limit(REQUESTS_RECENT_LIMIT))),
-        ]);
-        pendingData = pendingSnapshot.docs.map(d => ({ ...d.data(), id: d.id }));
-        recentData = recentSnapshot.docs.map(d => ({ ...d.data(), id: d.id }));
+        const keep = (item) => item.storage === myLab.storage && (item.status === 'PENDING' || (item.createdAt || 0) >= recentCutoff);
+        let rows;
+        try {
+          // 권장: Firestore 색인(requests: labName ↑, createdAt ↓)이 있으면 최근 N건만 읽음
+          rows = toRows(await getDocs(query(reqRef, where('labName', '==', myLab.labName), orderBy('createdAt', 'desc'), limit(MY_LAB_REQUESTS_LIMIT))));
+        } catch (error) {
+          if (error?.code !== 'failed-precondition') throw error;
+          // 색인이 없으면 실험실 이름으로만 조회 (색인 없이도 동작)
+          console.info('ℹ️ requests 색인(labName ↑, createdAt ↓)을 만들면 읽기 횟수가 더 줄어듭니다.', error?.message);
+          rows = toRows(await getDocs(query(reqRef, where('labName', '==', myLab.labName))));
+        }
+        setRequests(mergeAndSortRequests([rows.filter(keep)]));
       } else {
-        const pendingSnapshot = await pendingSnapshotPromise;
-        pendingData = pendingSnapshot.docs.map(d => ({ ...d.data(), id: d.id }));
+        const pendingPromise = getDocs(query(reqRef, where('status', '==', 'PENDING')));
+        let pendingData = [];
+        let recentData = [];
+        if (includeRecent) {
+          const recentCutoff = Date.now() - (REQUESTS_RECENT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
+          const [pendingSnapshot, recentSnapshot] = await Promise.all([
+            pendingPromise,
+            getDocs(query(reqRef, where('createdAt', '>=', recentCutoff), orderBy('createdAt', 'desc'), limit(REQUESTS_RECENT_LIMIT))),
+          ]);
+          pendingData = toRows(pendingSnapshot);
+          recentData = toRows(recentSnapshot);
+        } else {
+          pendingData = toRows(await pendingPromise);
+        }
+        cleanupLegacyPersonalFields('requests', [...pendingData, ...recentData]);
+        setRequests((prev) => {
+          const preservedRecent = includeRecent ? recentData : prev.filter((item) => item.status !== 'PENDING');
+          return mergeAndSortRequests([pendingData, preservedRecent]);
+        });
       }
-
-      cleanupLegacyPersonalFields('requests', [...pendingData, ...recentData]);
-      setRequests((prev) => {
-        const preservedRecent = includeRecent ? recentData : prev.filter((item) => item.status !== 'PENDING');
-        return mergeAndSortRequests([pendingData, preservedRecent]);
-      });
       requestFetchMetaRef.current = { scope, fetchedAt: Date.now() };
       markDataSynced();
     } catch (error) {
@@ -1203,7 +1337,7 @@ export default function App() {
     } finally {
       setIsRequestsLoading(false);
     }
-  }, [appId, cleanupLegacyPersonalFields, currentUser, db, isDemoMode, markDataSynced, mergeAndSortRequests, networkState, user]);
+  }, [appId, cleanupLegacyPersonalFields, currentUser, db, isDemoMode, markDataSynced, mergeAndSortRequests, myLab, networkState, user]);
 
   const loadHistoryOnce = useCallback(async ({ force = false } = {}) => {
     if (isDemoMode || !user || !db || currentUser !== 'admin' || networkState === 'offline') return;
@@ -1225,7 +1359,7 @@ export default function App() {
       constraints.push(orderBy('processedAt', 'desc'));
       constraints.push(limit(HISTORY_DEFAULT_LIMIT));
 
-      const histRef = query(collection(db, 'artifacts', appId, 'public', 'data', 'history'), ...constraints);
+      const histRef = query(colRef('history'), ...constraints);
       const snapshot = await getDocs(histRef);
       const data = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
       cleanupLegacyPersonalFields('history', data);
@@ -1240,6 +1374,8 @@ export default function App() {
   }, [appId, cleanupLegacyPersonalFields, currentUser, db, historyFilter.endDate, historyFilter.startDate, isDemoMode, markDataSynced, networkState, stripSensitiveRequestFields, user]);
 
   // --- 2. Data Sync Effects ---
+  // 💡 사용량 절약 원칙: 실시간 연결(onSnapshot)은 꼭 필요한 화면에서만, 필요한 범위만 연결합니다.
+  //    탭을 옮겨도 같은 범위를 보고 있으면 연결을 끊었다 다시 맺지 않도록 '범위 키'로 관리합니다.
   useEffect(() => {
     loadNoticesOnce();
   }, [loadNoticesOnce]);
@@ -1249,80 +1385,100 @@ export default function App() {
     loadStaticReferenceData();
   }, [currentUser, loadStaticReferenceData]);
 
+  const isNoticesTabActive = currentUser === 'admin' && activeTab === 'notices';
   useEffect(() => {
-    if (isDemoMode || !user || !db || currentUser !== 'admin' || activeTab !== 'notices') return;
+    if (isDemoMode || !user || !db || !isNoticesTabActive) return;
     if (networkState === 'offline' || isRealtimePaused) return;
 
-    const noticesRef = collection(db, 'artifacts', appId, 'public', 'data', 'notices');
-    const unsubNotices = onSnapshot(noticesRef, (snapshot) => {
-      const data = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
-      setNotices(sortNoticeItems(data));
+    const noticesQuery = query(colRef('notices'), orderBy('createdAt', 'desc'), limit(NOTICES_ADMIN_LIMIT));
+    const unsubNotices = onSnapshot(noticesQuery, (snapshot) => {
+      setNotices(sortNoticeItems(snapshot.docs.map(d => ({ ...d.data(), id: d.id }))));
       noticesLoadedRef.current = true;
       markDataSynced();
     });
 
     return () => unsubNotices();
-  }, [activeTab, appId, currentUser, db, isDemoMode, isRealtimePaused, markDataSynced, networkState, sortNoticeItems, user]);
+  }, [appId, db, isDemoMode, isNoticesTabActive, isRealtimePaused, markDataSynced, networkState, sortNoticeItems, user]);
 
   const shouldRealtimeRequests = currentUser === 'admin' && ['approvals', 'dashboard'].includes(activeTab);
-  const shouldIncludeRecentRequests = activeTab === 'my_requests' || (currentUser === 'admin' && activeTab === 'approvals' && approvalViewTab === 'all');
+  const shouldIncludeRecentRequests = currentUser === 'admin' && activeTab === 'approvals' && approvalViewTab === 'all';
+  const isMyRequestsTab = currentUser === 'user' && activeTab === 'my_requests';
+  const myLabKey = myLab ? `${myLab.storage}|${myLab.labName}` : '';
 
+  // 로그아웃 시 화면 데이터 정리
   useEffect(() => {
-    if (isDemoMode || !user || !db) return;
+    if (isDemoMode || currentUser) return;
+    setInventory([]);
+    setRequests([]);
+    setHistory([]);
+    requestFetchMetaRef.current = { scope: '', fetchedAt: 0 };
+    historyFetchMetaRef.current = { scope: '', fetchedAt: 0 };
+  }, [currentUser, isDemoMode]);
 
-    if (!currentUser) {
-      setInventory([]);
-      setRequests([]);
-      setHistory([]);
-      requestFetchMetaRef.current = { scope: '', fetchedAt: 0 };
-      historyFetchMetaRef.current = { scope: '', fetchedAt: 0 };
-      return;
-    }
+  // 연구원: 신청 현황 화면을 열 때 '내 실험실' 신청만 1회 조회
+  useEffect(() => {
+    if (isDemoMode || !user || !db || !isMyRequestsTab) return;
+    if (networkState === 'offline' || isRealtimePaused) return;
+    loadRequestsOnce();
+  }, [db, isDemoMode, isMyRequestsTab, isRealtimePaused, loadRequestsOnce, myLabKey, networkState, user]);
 
+  // 관리자: 대시보드·승인 화면에서 '승인 대기' 신청만 실시간 연결 (두 화면을 오가도 연결 유지)
+  useEffect(() => {
+    if (isDemoMode || !user || !db || !shouldRealtimeRequests) return;
     if (networkState === 'offline' || isRealtimePaused) return;
 
-    if (!shouldRealtimeRequests && activeTab === 'my_requests') {
-      loadRequestsOnce({ includeRecent: true });
-    }
-
-    if (!shouldRealtimeRequests) return;
-
-    loadRequestsOnce({ includeRecent: shouldIncludeRecentRequests });
-    const reqRef = query(collection(db, 'artifacts', appId, 'public', 'data', 'requests'), where('status', '==', 'PENDING'));
-    const unsubReq = onSnapshot(reqRef, (snapshot) => {
+    const pendingQuery = query(colRef('requests'), where('status', '==', 'PENDING'));
+    const unsubReq = onSnapshot(pendingQuery, (snapshot) => {
       const pendingData = snapshot.docs.map(d => ({ ...d.data(), id: d.id }));
       cleanupLegacyPersonalFields('requests', pendingData);
       setRequests(prev => mergeAndSortRequests([pendingData, prev.filter(item => item.status !== 'PENDING')]));
-      requestFetchMetaRef.current = { scope: `${currentUser}:requests:${REQUESTS_RECENT_LOOKBACK_DAYS}`, fetchedAt: Date.now() };
       markDataSynced();
     });
 
     return () => unsubReq();
-  }, [activeTab, appId, approvalViewTab, cleanupLegacyPersonalFields, currentUser, db, isDemoMode, isRealtimePaused, loadRequestsOnce, markDataSynced, mergeAndSortRequests, networkState, shouldIncludeRecentRequests, shouldRealtimeRequests, user]);
+  }, [appId, cleanupLegacyPersonalFields, db, isDemoMode, isRealtimePaused, markDataSynced, mergeAndSortRequests, networkState, shouldRealtimeRequests, user]);
 
-  const shouldSubscribeInventory = currentUser === 'admin'
-    ? ['dashboard', 'admin_inventory', 'approvals'].includes(activeTab)
-    : ['request', 'public_status', 'safety_status'].includes(activeTab);
+  // 관리자: '전체 내역' 탭을 열 때만 최근 처리 내역을 1회 조회
+  useEffect(() => {
+    if (isDemoMode || !user || !db || !shouldIncludeRecentRequests) return;
+    if (networkState === 'offline' || isRealtimePaused) return;
+    loadRequestsOnce({ includeRecent: true });
+  }, [db, isDemoMode, isRealtimePaused, loadRequestsOnce, networkState, shouldIncludeRecentRequests, user]);
+
+  // 재고 실시간 연결 범위
+  //  - 관리자(대시보드·재고·승인): 전체
+  //  - 연구원 보관 현황 화면: 전체 / 연구원 신청서: 선택한 실험실 재고만 (읽기 횟수 크게 절약)
+  const inventoryScopeKey = (() => {
+    if (!currentUser) return '';
+    if (currentUser === 'admin') return ['dashboard', 'admin_inventory', 'approvals'].includes(activeTab) ? 'all' : '';
+    if (activeTab === 'public_status') return 'all';
+    if (activeTab === 'request' && requestForm.storage && requestForm.labName) return `lab:${requestForm.storage}|${requestForm.labName}`;
+    return '';
+  })();
 
   useEffect(() => {
-    if (isDemoMode || !user || !db || !currentUser) return;
-    if (!shouldSubscribeInventory) return;
+    if (isDemoMode || !user || !db || !inventoryScopeKey) return;
     if (networkState === 'offline' || isRealtimePaused) return;
 
-    const invRef = collection(db, 'artifacts', appId, 'public', 'data', 'inventory');
-    const unsubInv = onSnapshot(invRef, (snapshot) => {
+    let invQuery = colRef('inventory');
+    if (inventoryScopeKey.startsWith('lab:')) {
+      const [storage, labName] = inventoryScopeKey.slice(4).split('|');
+      invQuery = query(invQuery, where('storage', '==', storage), where('labName', '==', labName));
+    }
+    const unsubInv = onSnapshot(invQuery, (snapshot) => {
       setInventory(snapshot.docs.map(d => ({ ...d.data(), id: d.id })));
       markDataSynced();
     });
 
     return () => unsubInv();
-  }, [activeTab, appId, currentUser, db, isDemoMode, isRealtimePaused, markDataSynced, networkState, shouldSubscribeInventory, user]);
+  }, [appId, db, inventoryScopeKey, isDemoMode, isRealtimePaused, markDataSynced, networkState, user]);
 
+  const isHistoryTab = currentUser === 'admin' && activeTab === 'history';
   useEffect(() => {
-    if (isDemoMode || !user || !db || currentUser !== 'admin' || activeTab !== 'history') return;
+    if (isDemoMode || !user || !db || !isHistoryTab) return;
     if (networkState === 'offline' || isRealtimePaused) return;
     loadHistoryOnce();
-  }, [activeTab, currentUser, db, isDemoMode, isRealtimePaused, loadHistoryOnce, networkState, user]);
+  }, [db, isDemoMode, isHistoryTab, isRealtimePaused, loadHistoryOnce, networkState, user]);
 
   // --- Logic Helpers ---
   const showAlert = (title, message) => setModal({ isOpen: true, type: 'info', title, message, onConfirm: null });
@@ -1335,7 +1491,7 @@ export default function App() {
   };
 
   useEffect(() => {
-      if (currentUser === 'admin' && ['public_status', 'safety_status'].includes(activeTab)) {
+      if (currentUser === 'admin' && activeTab === 'public_status') {
           setActiveTab('dashboard');
           return;
       }
@@ -1346,20 +1502,26 @@ export default function App() {
 
   // ── 로그아웃: 모든 UI 상태 초기화 ──
   const handleLogout = () => {
+      // 관리자(이메일 계정)였다면 Firebase 에서도 로그아웃 → onAuthStateChanged 가 익명 계정으로 다시 접속
+      if (auth && auth.currentUser && !auth.currentUser.isAnonymous) {
+          signOut(auth).catch((error) => console.error('로그아웃 실패', error));
+      }
       setCurrentUser(null);
+      setShelfMoveModal(null);
+      setRecentSubmissions([]);
       legacyCleanupRef.current = { requests: 'idle', history: 'idle' };
       requestFetchMetaRef.current = { scope: '', fetchedAt: 0 };
       historyFetchMetaRef.current = { scope: '', fetchedAt: 0 };
       staticDataLoadedRef.current = false;
       noticesLoadedRef.current = false;
-      setRequests([]);
-      setHistory([]);
-      setInventory([]);
+      // 데모 모드는 화면 안에만 데이터가 있으므로 로그아웃해도 유지 (역할을 바꿔가며 둘러볼 수 있게)
+      if (!isDemoMode) {
+          setRequests([]);
+          setHistory([]);
+          setInventory([]);
+      }
       setIsRequestsLoading(false);
       setIsHistoryLoading(false);
-      setBulkImportModal(false);
-      setBulkImportRows([]);
-      setBulkImportErrors([]);
       setEditingRequest(null);
       setShowPasswordModal(false);
       setPasswordInput('');
@@ -1411,6 +1573,7 @@ export default function App() {
   const adminLockUntilRef = useRef(0);
 
   const handleAdminLogin = async () => {
+      if (isAdminLoggingIn) return;
       const now = Date.now();
       if (now < adminLockUntilRef.current) {
           const remaining = Math.ceil((adminLockUntilRef.current - now) / 1000);
@@ -1418,37 +1581,72 @@ export default function App() {
           return;
       }
 
-      // ⚠️ 보안 강화 방법:
-      // 1. 아래 평문 비교를 SHA-256 해시 비교로 교체하세요 (브라우저 내장 crypto API 사용 가능):
-      //    const encoder = new TextEncoder();
-      //    const data = encoder.encode(passwordInput);
-      //    const hash = await crypto.subtle.digest('SHA-256', data);
-      //    const hashHex = Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('');
-      //    const correct = hashHex === '미리_계산한_해시값';
-      // 2. 장기적으로는 Firebase Authentication(이메일/비밀번호)으로 전환하세요.
-      const ADMIN_PW = '4571'; // ← 이 값을 원하는 비밀번호로 변경하세요
-      const correct = passwordInput === ADMIN_PW;
-
-      if (correct) {
+      const email = adminEmailInput.trim();
+      const enterAdmin = () => {
           adminLoginAttemptsRef.current = 0;
           setCurrentUser('admin');
           navigateTo('dashboard');
           setShowPasswordModal(false);
           setPasswordInput('');
-      } else {
+      };
+
+      // 데모 모드(서버 미연결)에서는 저장되는 데이터가 없으므로 화면 확인용으로 바로 진입
+      if (isDemoMode || !auth) {
+          enterAdmin();
+          return;
+      }
+
+      if (!email || !passwordInput) {
+          showAlert("안내", "관리자 이메일과 비밀번호를 입력해주세요.");
+          return;
+      }
+
+      setIsAdminLoggingIn(true);
+      try {
+          // 비밀번호는 앱 코드에 저장하지 않고 Firebase Authentication 이 서버에서 확인합니다.
+          await signInWithEmailAndPassword(auth, email, passwordInput);
+          try { window.localStorage.setItem('hazmat_admin_email', email); } catch { /* 저장 실패는 무시 */ }
+          enterAdmin();
+      } catch (error) {
+          console.warn('관리자 로그인 실패', error?.code);
           adminLoginAttemptsRef.current += 1;
           if (adminLoginAttemptsRef.current >= 5) {
               adminLockUntilRef.current = Date.now() + 30_000;
               adminLoginAttemptsRef.current = 0;
-              showAlert("경고", "비밀번호를 5회 틀렸습니다. 30초 후 다시 시도해주세요.");
+              showAlert("경고", "로그인에 5회 실패했습니다. 30초 후 다시 시도해주세요.");
+          } else if (error?.code === 'auth/network-request-failed') {
+              showAlert("오류", "네트워크 연결을 확인해주세요.");
+          } else if (error?.code === 'auth/too-many-requests') {
+              showAlert("경고", "로그인 시도가 너무 많아 잠시 차단되었습니다. 잠시 후 다시 시도해주세요.");
           } else {
-              showAlert("경고", `비밀번호가 올바르지 않습니다. (${adminLoginAttemptsRef.current}/5)`);
+              showAlert("경고", `이메일 또는 비밀번호가 올바르지 않습니다. (${adminLoginAttemptsRef.current}/5)`);
           }
+      } finally {
+          setIsAdminLoggingIn(false);
       }
   };
 
+  // 관리자 버튼: 이미 관리자 계정으로 로그인된 상태(새로고침 등)면 비밀번호 없이 바로 진입
+  const handleAdminButton = () => {
+      if (auth && auth.currentUser && !auth.currentUser.isAnonymous) {
+          setCurrentUser('admin');
+          navigateTo('dashboard');
+          return;
+      }
+      setShowPasswordModal(true);
+  };
+
   const handleUserEntry = () => {
+      // 관리자 계정이 남아 있으면 로그아웃 후 익명으로 전환 (연구원 화면에 관리자 권한이 남지 않도록)
+      if (auth && auth.currentUser && !auth.currentUser.isAnonymous) {
+          signOut(auth).catch((error) => console.error('로그아웃 실패', error));
+      }
       setCurrentUser('user');
+      // 이 기기에 기억된 실험실이 있으면 신청서에 미리 채움
+      if (myLab) {
+          const lab = labs.find(l => l.name === myLab.labName && l.storage === myLab.storage);
+          setRequestForm(prev => ({ ...prev, storage: myLab.storage, labName: myLab.labName, ext: lab ? lab.ext : '' }));
+      }
       navigateTo('request');
   };
 
@@ -1467,6 +1665,63 @@ export default function App() {
   };
 
   // --- CRUD Operations ---
+  // 기억된 실험실이 기초 데이터에서 삭제·이름 변경됐으면 기억을 지우고, 내선번호를 채워 넣음
+  useEffect(() => {
+    if (currentUser !== 'user' || labs.length === 0 || !myLab) return;
+    const lab = labs.find(l => l.name === myLab.labName && l.storage === myLab.storage);
+    if (!lab) {
+      saveMyLab(null, null);
+      setRequestForm(prev => (prev.labName === myLab.labName && prev.storage === myLab.storage ? { ...prev, storage: '', labName: '', ext: '' } : prev));
+      return;
+    }
+    setRequestForm(prev => (prev.labName === lab.name && prev.storage === lab.storage && !prev.ext ? { ...prev, ext: lab.ext } : prev));
+  }, [currentUser, labs, myLab, saveMyLab]);
+
+  // ──────────────────────────────────────────────────────────
+  // 실험실별 보관 현황 (신청서에서 사용)
+  // ──────────────────────────────────────────────────────────
+  const resolveChemicalKey = useCallback((name) => normalizeChemicalKey(
+    getPreferredChemicalLabel(findChemicalByAnyName(name)?.name || name)
+  ), [findChemicalByAnyName]);
+
+  // 선택한 저장소·실험실의 물질별 보관량 → [{ key, name, totals: {L, kg}, shelves, manufacturers, items }]
+  const getLabStock = useCallback((storage, labName) => {
+    if (!storage || !labName) return [];
+    const groups = new Map();
+    inventory
+      .filter(item => item.storage === storage && item.labName === labName && Number(item.amount) > 0)
+      .forEach(item => {
+        const key = resolveChemicalKey(item.chemicalName);
+        if (!groups.has(key)) groups.set(key, { key, name: item.chemicalName, items: [] });
+        groups.get(key).items.push(item);
+      });
+    return [...groups.values()]
+      .map(group => ({
+        ...group,
+        totals: sumByBaseUnit(group.items),
+        shelves: Array.from(new Set(group.items.map(item => item.shelf || '미지정'))).sort((a, b) => a.localeCompare(b, 'ko', { numeric: true })),
+        manufacturers: Array.from(new Set(group.items.map(item => getManufacturerName(item.manufacturer)).filter(Boolean))),
+      }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name), 'ko'));
+  }, [inventory, resolveChemicalKey]);
+
+  // 반출 신청 가능 여부 → 문제가 없으면 null, 있으면 { reason, message }
+  const checkOutRequestStock = (form) => {
+    if (form.type !== 'OUT' || !form.storage || !form.labName || !form.chemicalName) return null;
+    const stock = getLabStock(form.storage, form.labName).find(group => group.key === resolveChemicalKey(form.chemicalName));
+    const unit = form.bottleSize > 0 ? 'L' : (form.unit || 'L');
+    const { base } = getUnitInfo(unit);
+    const available = roundQty(stock?.totals?.[base] || 0);
+    if (!(available > 0)) {
+      return { reason: 'none', available: 0, base, message: `${form.labName}에는 ${form.chemicalName} 보관 재고가 없어 반출 신청을 할 수 없습니다.\n실험실과 물질명이 맞는지 확인해주세요.` };
+    }
+    const requested = toBaseAmount(form.amount, unit);
+    if (requested > available) {
+      return { reason: 'over', available, base, message: `반출 수량(${formatQty(requested)}${base})이 ${form.labName}의 보관량(${formatQty(available)}${base})보다 많습니다.\n보관량 이하로 입력해주세요.` };
+    }
+    return null;
+  };
+
   const submitRequest = async (keepForm = false) => {
     if (isSubmitting) return;
     if (!requestForm.labName || !requestForm.chemicalName || !requestForm.amount) {
@@ -1476,20 +1731,11 @@ export default function App() {
       showAlert("안내", "반출입 예정일을 선택해주세요."); return;
     }
 
-    // ✅ 반출(OUT) 신청 시 현재 재고 사전 검증 (경고만 표시, 차단은 아님)
-    if (requestForm.type === 'OUT' && requestForm.storage && requestForm.chemicalName) {
-      const requestedAmt = parseFloat(requestForm.amount) || 0;
-      const availableItems = inventory.filter(item =>
-        item.storage === requestForm.storage &&
-        item.chemicalName === requestForm.chemicalName &&
-        item.labName === requestForm.labName
-      );
-      const totalAvailable = availableItems.reduce((sum, item) => sum + Number(item.amount), 0);
-      if (totalAvailable === 0) {
-        showAlert("재고 주의", `현재 ${requestForm.storage}에 ${requestForm.chemicalName} 재고가 없습니다.\n신청은 가능하지만 관리자 승인 시 반려될 수 있습니다.`);
-      } else if (requestedAmt > totalAvailable) {
-        showAlert("재고 주의", `요청 수량(${requestedAmt}L)이 현재 재고(${totalAvailable}L)를 초과합니다.\n신청은 가능하지만 관리자 승인 시 반려될 수 있습니다.`);
-      }
+    // ✅ 반출(OUT) 신청: 선택한 실험실에 해당 물질이 없거나 수량이 부족하면 신청 자체를 막음
+    const outCheck = checkOutRequestStock(requestForm);
+    if (outCheck) {
+      showAlert("반출 불가", outCheck.message);
+      return;
     }
     const chem = findChemicalByAnyName(requestForm.chemicalName);
     // 프리셋(4L병/18L캔) 처리
@@ -1518,8 +1764,8 @@ export default function App() {
         ...requestForm,
         chemicalName: chem ? getPreferredChemicalLabel(chem.name) : requestForm.chemicalName,
         // ✅ amount를 숫자로 통일 저장 (문자열/숫자 혼용 방지)
-        amount: parseFloat(finalAmt) || 0,
-        bottleSize: parseFloat(finalBotSz) || 0,
+        amount: roundQty(parseFloat(finalAmt) || 0),
+        bottleSize: roundQty(parseFloat(finalBotSz) || 0),
         bottleUnit: finalBotUnit,
         bottleCount: finalBotCount ? String(finalBotCount) : ''
     };
@@ -1529,17 +1775,27 @@ export default function App() {
         if (isDemoMode) {
             setRequests([{...newRequest, id: Date.now()}, ...requests]);
         } else {
-            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'requests'), newRequest);
+            await addDoc(colRef('requests'), newRequest);
         }
+        saveMyLab(requestForm.storage, requestForm.labName);
+        setRecentSubmissions(prev => [...prev, {
+            id: `${Date.now()}_${prev.length}`,
+            actionDate: newRequest.actionDate,
+            storage: newRequest.storage,
+            labName: newRequest.labName,
+            type: newRequest.type,
+            chemicalName: newRequest.chemicalName,
+            amountText: `${formatQty(newRequest.amount)}${newRequest.unit || 'L'}`,
+        }]);
         if (keepForm) {
             // 이어서 신청: 저장소·실험실·유형 유지, 물질/수량/제조사만 초기화
             setRequestForm(prev => ({ ...prev, chemicalName: '', amount: '', manufacturer: '', chemType: '', cas: '', unit: 'L', bottleSize: 0, bottleUnit: '', bottleCount: '', directSize: '', directUnit: '병', directCount: '' }));
             showAlert("성공", "신청이 완료되었습니다. 다음 물질을 신청해주세요.");
         } else {
-            setRequestForm({ type: 'IN', actionDate: getTodayString(), labName: '', storage: '', ext: '', chemicalName: '', amount: '', unit: 'L', manufacturer: '', chemType: '', bottleSize: 0, bottleUnit: '', bottleCount: '', directSize: '', directUnit: '병', directCount: '' });
+            setRequestForm({ type: 'IN', actionDate: getTodayString(), labName: requestForm.labName, storage: requestForm.storage, ext: requestForm.ext, chemicalName: '', amount: '', unit: 'L', manufacturer: '', chemType: '', bottleSize: 0, bottleUnit: '', bottleCount: '', directSize: '', directUnit: '병', directCount: '' });
             navigateTo('my_requests');
         }
-    } catch (e) {
+    } catch {
         showAlert("오류", "신청 중 오류가 발생했습니다.");
     } finally {
         setIsSubmitting(false);
@@ -1548,7 +1804,7 @@ export default function App() {
 
   const approveRequest = async (req) => {
     if (!req?.id) return;
-    const requestActionKey = String(req.id);
+    
     const gate = beginRequestAction(req.id);
     if (!gate.ok) {
       if (gate.reason === 'locked') showAlert('안내', '이미 처리 중인 신청입니다. 잠시만 기다려주세요.');
@@ -1565,12 +1821,12 @@ export default function App() {
 
     try {
       const isCheckIn = req.type === 'IN';
-      const targetAmount = Number(req.amount);
+      const targetAmount = roundQty(req.amount);
       const matchedChemical = findChemicalByAnyName(req.chemicalName);
       const preparedReq = {
         ...req,
         chemicalName: String(req.chemicalName || '').trim(),
-        manufacturer: String(req.manufacturer || '').trim(),
+        manufacturer: getManufacturerName(req.manufacturer),
         amount: targetAmount,
         unit: req.unit || 'L',
         chemType: normalizeChemicalType(req.chemType) || getResolvedChemicalType(req, chemicals) || normalizeChemicalType(matchedChemical?.type || '') || '미지정',
@@ -1599,42 +1855,54 @@ export default function App() {
         return;
       }
 
-      const manualAllocations = requested.allocations || [];
-      if (manualAllocations.length > 0) {
-        const allocationTotal = manualAllocations.reduce((sum, item) => sum + Number(item.amount), 0);
-        if (Math.abs(allocationTotal - targetAmount) > 0.000001) {
-          showAlert('오류', `선반 분할 합계(${allocationTotal}${preparedReq.unit || 'L'})가 총 수량(${targetAmount}${preparedReq.unit || 'L'})과 다릅니다.`);
+      const manualAllocationsRaw = requested.allocations || [];
+      if (manualAllocationsRaw.length > 0) {
+        const allocationTotal = roundQty(manualAllocationsRaw.reduce((sum, item) => sum + Number(item.amount), 0));
+        if (Math.abs(allocationTotal - targetAmount) > 0.0005) {
+          showAlert('오류', `선반 분할 합계(${formatQty(allocationTotal)}${preparedReq.unit || 'L'})가 총 수량(${formatQty(targetAmount)}${preparedReq.unit || 'L'})과 다릅니다.`);
           return;
         }
       }
 
-      const baseInventory = inventory.map(item => ({ ...item, amount: Number(item.amount) }));
+      // ✅ 단위 통일: mL → L, g → kg 로 환산해서 재고·기록에 저장 (단위가 섞여 합산되는 문제 방지)
+      const { base: baseUnit, factor: unitFactor } = getUnitInfo(preparedReq.unit);
+      const targetBase = roundQty(targetAmount * unitFactor);
+      const manualAllocations = manualAllocationsRaw.map(item => ({ shelf: item.shelf, amount: roundQty(Number(item.amount) * unitFactor) }));
+      const baseBottleSize = roundQty(Number(preparedReq.bottleSize || 0) * unitFactor);
+
+      const chemKey = normalizeChemicalKey(preparedReq.chemicalName);
+      const manufacturerKey = normalizeChemicalKey(preparedReq.manufacturer);
+      const sameUnitFamily = (item) => getUnitInfo(item.unit).base === baseUnit;
+
+      const baseInventory = inventory.map(item => ({ ...item, amount: roundQty(item.amount) }));
       let nextInventory = [...baseInventory];
       let resolvedAllocations = [];
 
       const addResolved = (shelf, amount) => {
         const normalizedShelf = shelf || '미지정';
         const existing = resolvedAllocations.find(item => item.shelf === normalizedShelf);
-        if (existing) existing.amount += Number(amount);
-        else resolvedAllocations.push({ shelf: normalizedShelf, amount: Number(amount) });
+        if (existing) existing.amount = roundQty(existing.amount + Number(amount));
+        else resolvedAllocations.push({ shelf: normalizedShelf, amount: roundQty(amount) });
       };
 
       if (isCheckIn) {
         resolvedAllocations = manualAllocations.length > 0
           ? manualAllocations.map(item => ({ ...item }))
-          : [{ shelf: preparedReq.shelf || '미지정', amount: targetAmount }];
+          : [{ shelf: preparedReq.shelf || '미지정', amount: targetBase }];
 
         resolvedAllocations.forEach((allocation, index) => {
           const shelf = allocation.shelf || '미지정';
           const found = nextInventory.find(item =>
             item.storage === preparedReq.storage &&
             (item.shelf || '미지정') === shelf &&
-            item.chemicalName === preparedReq.chemicalName &&
+            normalizeChemicalKey(item.chemicalName) === chemKey &&
             item.labName === preparedReq.labName &&
-            item.manufacturer === preparedReq.manufacturer
+            normalizeChemicalKey(getManufacturerName(item.manufacturer)) === manufacturerKey &&
+            sameUnitFamily(item)
           );
           if (found) {
-            found.amount = Number(found.amount) + Number(allocation.amount);
+            // 기존 행 단위(예: 예전 mL 행)에 맞춰 더함
+            found.amount = roundQty(Number(found.amount) + Number(allocation.amount) / getUnitInfo(found.unit).factor);
           } else {
             nextInventory.push({
               id: `NEW_IN_${index}_${Date.now()}`,
@@ -1642,66 +1910,75 @@ export default function App() {
               shelf,
               chemicalName: preparedReq.chemicalName,
               type: preparedReq.chemType,
-              amount: Number(allocation.amount),
-              unit: preparedReq.unit,
+              amount: roundQty(allocation.amount),
+              unit: baseUnit,
               manufacturer: preparedReq.manufacturer,
               labName: preparedReq.labName,
               cas: preparedReq.cas || '-',
-              bottleSize: preparedReq.bottleSize || 0,
+              bottleSize: baseBottleSize || 0,
               bottleUnit: preparedReq.bottleUnit || '',
-              bottleCount: preparedReq.bottleCount || '',
             });
           }
         });
       } else {
-        let candidatePool = nextInventory.filter(item =>
-          item.storage === preparedReq.storage && item.chemicalName === preparedReq.chemicalName && item.labName === preparedReq.labName
-        );
+        // ✅ 신청한 실험실의 재고에서만 출고 (예전에는 없으면 같은 저장소의 다른 실험실 재고를 차감했음)
+        // ✅ 신청서의 제조사와 같은 재고를 먼저 사용
+        const candidatePool = nextInventory
+          .filter(item =>
+            item.storage === preparedReq.storage &&
+            normalizeChemicalKey(item.chemicalName) === chemKey &&
+            item.labName === preparedReq.labName &&
+            sameUnitFamily(item) &&
+            Number(item.amount) > 0
+          )
+          .sort((a, b) => {
+            if (manufacturerKey) {
+              const aMatch = normalizeChemicalKey(getManufacturerName(a.manufacturer)) === manufacturerKey ? 0 : 1;
+              const bMatch = normalizeChemicalKey(getManufacturerName(b.manufacturer)) === manufacturerKey ? 0 : 1;
+              if (aMatch !== bMatch) return aMatch - bMatch;
+            }
+            return String(a.shelf || '').localeCompare(String(b.shelf || ''), 'ko', { numeric: true });
+          });
         if (candidatePool.length === 0) {
-          candidatePool = nextInventory.filter(item =>
-            item.storage === preparedReq.storage && item.chemicalName === preparedReq.chemicalName
-          );
-        }
-        candidatePool = candidatePool.slice().sort((a, b) => String(a.shelf || '').localeCompare(String(b.shelf || ''), 'ko', { numeric: true }));
-        if (candidatePool.length === 0) {
-          showAlert('실패', `해당 저장소에 ${preparedReq.chemicalName} 재고가 없습니다.
-[저장소: ${preparedReq.storage}]`);
+          showAlert('실패', `${preparedReq.labName}에 출고할 ${preparedReq.chemicalName} 재고가 없습니다.
+[저장소: ${preparedReq.storage}]
+
+다른 실험실 재고는 자동으로 차감하지 않습니다. 실험실이 맞는지 확인해주세요.`);
           return;
         }
 
+        const takeFrom = (items, amountBase, shelfLabel) => {
+          let remaining = roundQty(amountBase);
+          for (const item of items) {
+            if (remaining <= 0) break;
+            const itemFactor = getUnitInfo(item.unit).factor;
+            const itemBase = roundQty(Number(item.amount) * itemFactor);
+            const usable = roundQty(Math.min(itemBase, remaining));
+            if (usable <= 0) continue;
+            item.amount = roundQty(Number(item.amount) - usable / itemFactor);
+            remaining = roundQty(remaining - usable);
+            addResolved(shelfLabel || item.shelf || '미지정', usable);
+          }
+          return remaining;
+        };
+
         if (manualAllocations.length > 0) {
           for (const allocation of manualAllocations) {
-            let remainingOnShelf = Number(allocation.amount);
             const shelfMatches = candidatePool.filter(item => (item.shelf || '미지정') === (allocation.shelf || '미지정'));
             if (shelfMatches.length === 0) {
               showAlert('실패', `${allocation.shelf} 선반에 출고 가능한 재고가 없습니다.`);
               return;
             }
-            for (const item of shelfMatches) {
-              if (remainingOnShelf <= 0) break;
-              const usable = Math.min(Number(item.amount), remainingOnShelf);
-              if (usable <= 0) continue;
-              item.amount = Number(item.amount) - usable;
-              remainingOnShelf -= usable;
-              addResolved(allocation.shelf || '미지정', usable);
-            }
+            const remainingOnShelf = takeFrom(shelfMatches, allocation.amount, allocation.shelf || '미지정');
             if (remainingOnShelf > 0) {
-              showAlert('실패', `${allocation.shelf} 선반 재고가 부족합니다.`);
+              showAlert('실패', `${allocation.shelf} 선반 재고가 부족합니다. (부족분 ${formatQty(remainingOnShelf)}${baseUnit})`);
               return;
             }
           }
         } else {
-          let remaining = targetAmount;
-          for (const item of candidatePool) {
-            if (remaining <= 0) break;
-            const usable = Math.min(Number(item.amount), remaining);
-            if (usable <= 0) continue;
-            item.amount = Number(item.amount) - usable;
-            remaining -= usable;
-            addResolved(item.shelf || '미지정', usable);
-          }
+          const remaining = takeFrom(candidatePool, targetBase);
           if (remaining > 0) {
-            showAlert('실패', '재고가 부족하여 출고할 수 없습니다.');
+            showAlert('실패', `재고가 부족하여 출고할 수 없습니다. (부족분 ${formatQty(remaining)}${baseUnit})`);
             return;
           }
         }
@@ -1710,7 +1987,9 @@ export default function App() {
 
       const normalizedReq = {
         ...preparedReq,
-        amount: targetAmount,
+        amount: targetBase,
+        unit: baseUnit,
+        bottleSize: baseBottleSize,
         shelfAllocations: resolvedAllocations,
         shelf: resolvedAllocations.map(item => item.shelf).join(', ') || (preparedReq.shelf || '미지정'),
         inventoryLocked: false,
@@ -1737,12 +2016,12 @@ export default function App() {
 
         try {
           const historyDocIds = await fetchHistoryDocIdsByOriginalReqId(preparedReq.id);
-          const reqRef = doc(db, 'artifacts', appId, 'public', 'data', 'requests', preparedReq.id);
+          const reqRef = docRef('requests', preparedReq.id);
 
           await runTransaction(db, async (tx) => {
             const snap = await tx.get(reqRef);
             if (!snap.exists()) throw new Error('REQUEST_NOT_FOUND');
-            const currentStatus = snap.data()?.status;
+            
             // 재고 유지 승인은 이미 APPROVED인 상태에서도 재실행이 가능해야 함 (recycle 후 재승인 포함)
             // 단, 동시에 두 번 들어오는 것은 막아야 하므로 processedAt 비교로 중복 commit 방지
             const prevProcessedAt = snap.data()?.processedAt || 0;
@@ -1751,16 +2030,19 @@ export default function App() {
             }
             tx.update(reqRef, {
               status: 'APPROVED',
+              amount: normalizedReq.amount,
+              unit: normalizedReq.unit,
+              bottleSize: normalizedReq.bottleSize || 0,
               shelf: normalizedReq.shelf,
               shelfAllocations: normalizedReq.shelfAllocations,
               recycledAt: deleteField(),
               processedAt,
             });
             historyDocIds.forEach((historyId) => {
-              tx.delete(doc(db, 'artifacts', appId, 'public', 'data', 'history', historyId));
+              tx.delete(docRef('history', historyId));
             });
             historyEntries.forEach((entry) => {
-              const histRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'history'));
+              const histRef = doc(colRef('history'));
               const { id: _tempId, ...payload } = entry;
               tx.set(histRef, payload);
             });
@@ -1795,7 +2077,7 @@ export default function App() {
 
       try {
         const historyDocIds = await fetchHistoryDocIdsByOriginalReqId(preparedReq.id);
-        const reqRef = doc(db, 'artifacts', appId, 'public', 'data', 'requests', preparedReq.id);
+        const reqRef = docRef('requests', preparedReq.id);
 
         // ✅ 방어선 4: Firestore 트랜잭션으로 상태를 읽어서 PENDING일 때만 갱신
         // → 두 번째 호출이 여기까지 와도 트랜잭션이 '이미 APPROVED'를 감지하고 거부
@@ -1810,20 +2092,33 @@ export default function App() {
           }
 
           // 재고 업데이트 (기존 문서 차감/삭제)
-          const nextMap = new Map(nextInventory.filter(item => !String(item.id).startsWith('NEW_IN_')).map(item => [String(item.id), Number(item.amount)]));
-          inventory.forEach((item) => {
-            const currentAmount = Number(item.amount);
-            const newAmount = nextMap.has(String(item.id)) ? Number(nextMap.get(String(item.id))) : 0;
-            if (newAmount === currentAmount) return;
-            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'inventory', item.id);
-            if (newAmount <= 0) tx.delete(docRef);
-            else tx.update(docRef, { amount: newAmount });
+          const nextMap = new Map(nextInventory.filter(item => !String(item.id).startsWith('NEW_IN_')).map(item => [String(item.id), roundQty(item.amount)]));
+          const inventoryChanges = inventory
+            .map((item) => ({
+              item,
+              currentAmount: roundQty(item.amount),
+              newAmount: nextMap.has(String(item.id)) ? roundQty(nextMap.get(String(item.id))) : 0,
+            }))
+            .filter(({ currentAmount, newAmount }) => newAmount !== currentAmount);
+
+          // ✅ 화면에 보이던 재고가 그사이 다른 곳(다른 탭·다른 관리자)에서 바뀌었으면 중단 → 덮어쓰기 방지
+          const changeRefs = inventoryChanges.map(({ item }) => docRef('inventory', item.id));
+          const changeSnaps = await Promise.all(changeRefs.map((ref) => tx.get(ref)));
+          changeSnaps.forEach((invSnap, index) => {
+            if (!invSnap.exists() || roundQty(invSnap.data()?.amount) !== inventoryChanges[index].currentAmount) {
+              throw new Error('STALE_INVENTORY');
+            }
+          });
+
+          inventoryChanges.forEach(({ newAmount }, index) => {
+            if (newAmount <= 0) tx.delete(changeRefs[index]);
+            else tx.update(changeRefs[index], { amount: newAmount });
           });
 
           // 새 재고 문서 (반입의 경우)
           nextInventory.filter(item => String(item.id).startsWith('NEW_IN_')).forEach((item) => {
-            const docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'));
-            tx.set(docRef, {
+            const targetDocRef = doc(colRef('inventory'));
+            tx.set(targetDocRef, {
               storage: item.storage,
               shelf: item.shelf,
               chemicalName: item.chemicalName,
@@ -1835,13 +2130,15 @@ export default function App() {
               cas: item.cas || '-',
               bottleSize: item.bottleSize || 0,
               bottleUnit: item.bottleUnit || '',
-              bottleCount: item.bottleCount || '',
             });
           });
 
           // 요청 상태를 APPROVED로 갱신 (트랜잭션 내부이므로 경쟁조건 없음)
           tx.update(reqRef, {
             status: 'APPROVED',
+            amount: normalizedReq.amount,
+            unit: normalizedReq.unit,
+            bottleSize: normalizedReq.bottleSize || 0,
             shelf: normalizedReq.shelf,
             shelfAllocations: normalizedReq.shelfAllocations,
             recycledAt: deleteField(),
@@ -1851,23 +2148,25 @@ export default function App() {
 
           // 기존 히스토리 삭제 + 새 히스토리 기록
           historyDocIds.forEach((historyId) => {
-            tx.delete(doc(db, 'artifacts', appId, 'public', 'data', 'history', historyId));
+            tx.delete(docRef('history', historyId));
           });
           historyEntries.forEach((entry) => {
-            const histRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'history'));
+            const histRef = doc(colRef('history'));
             const { id: _tempId, ...payload } = entry;
             tx.set(histRef, payload);
           });
         });
 
-        setInventory(nextInventory);
+        // 재고 화면은 실시간 연결이 서버 값으로 자동 갱신 (임시 id 행이 남지 않도록 직접 덮어쓰지 않음)
         setRequests(prev => prev.map(r => r.id === preparedReq.id ? { ...r, ...normalizedReq, status: 'APPROVED', recycledAt: null } : r));
         setHistory(prev => [...historyEntries, ...prev.filter(h => h.originalReqId !== preparedReq.id)]);
         invalidateLiveFetchCaches();
         showAlert('완료', '신청이 승인되고 재고/기록이 반영되었습니다.');
       } catch (e) {
         console.error(e);
-        if (e?.message === 'ALREADY_PROCESSED') {
+        if (e?.message === 'STALE_INVENTORY') {
+          showAlert('안내', '그사이 재고가 다른 곳에서 변경되었습니다. 화면이 최신 재고로 갱신되면 다시 승인해주세요.');
+        } else if (e?.message === 'ALREADY_PROCESSED') {
           // 다른 탭 또는 직전 호출이 이미 승인 완료한 경우
           invalidateLiveFetchCaches();
           showAlert('안내', '이미 다른 요청으로 승인 처리된 신청입니다. 목록을 새로고침합니다.');
@@ -1916,12 +2215,12 @@ export default function App() {
           try {
               const historyDocIds = await fetchHistoryDocIdsByOriginalReqId(id);
               const batch = writeBatch(db);
-              batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'requests', id), {
+              batch.update(docRef('requests', id), {
                   status: 'REJECTED',
                   processedAt,
               });
               historyDocIds.forEach((historyId) => {
-                  batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'history', historyId));
+                  batch.delete(docRef('history', historyId));
               });
               await batch.commit();
               setRequests(prev => prev.map(r => r.id === id ? updatedRequest : r));
@@ -1937,6 +2236,74 @@ export default function App() {
       }
   };
 
+  // 승인된 신청을 되돌릴 때의 재고 계산 (대기로 이동 · 완전 삭제 공용)
+  // - 승인 당시 단위(req.unit)를 기준 단위로 환산한 뒤, 각 재고 행의 단위에 맞춰 더하거나 뺍니다.
+  const buildRollbackInventory = (req) => {
+      let nextInv = inventory.map(item => ({ ...item, amount: roundQty(item.amount) }));
+      if (req.status !== 'APPROVED' || req.inventoryLocked) return nextInv;
+
+      const reqFactor = getUnitInfo(req.unit).factor;
+      const reqBase = getUnitInfo(req.unit).base;
+      const chemKey = normalizeChemicalKey(req.chemicalName);
+      const manufacturerKey = normalizeChemicalKey(getManufacturerName(req.manufacturer));
+      const allocations = Array.isArray(req.shelfAllocations) && req.shelfAllocations.length > 0
+          ? req.shelfAllocations
+          : [{ shelf: req.shelf || '미지정', amount: Number(req.amount) }];
+
+      allocations.forEach((allocation) => {
+          const allocBase = roundQty(Number(allocation.amount) * reqFactor);
+          const matches = (item) =>
+              item.storage === req.storage &&
+              (item.shelf || '미지정') === (allocation.shelf || '미지정') &&
+              normalizeChemicalKey(item.chemicalName) === chemKey &&
+              item.labName === req.labName &&
+              getUnitInfo(item.unit).base === reqBase;
+
+          if (req.type === 'IN') {
+              // 반입 취소: 들어왔던 수량만큼 다시 뺌 (같은 제조사 행)
+              let remaining = allocBase;
+              nextInv = nextInv.map((item) => {
+                  if (remaining <= 0 || !matches(item) || normalizeChemicalKey(getManufacturerName(item.manufacturer)) !== manufacturerKey) return item;
+                  const itemFactor = getUnitInfo(item.unit).factor;
+                  const usable = roundQty(Math.min(roundQty(item.amount * itemFactor), remaining));
+                  remaining = roundQty(remaining - usable);
+                  return { ...item, amount: roundQty(item.amount - usable / itemFactor) };
+              }).filter(item => Number(item.amount) > 0);
+          } else {
+              // 반출 취소: 나갔던 수량을 다시 더함 (같은 제조사 행 우선)
+              const candidates = nextInv
+                  .map((item, index) => ({ item, index }))
+                  .filter(({ item }) => matches(item))
+                  .sort((a, b) => {
+                      const aMatch = normalizeChemicalKey(getManufacturerName(a.item.manufacturer)) === manufacturerKey ? 0 : 1;
+                      const bMatch = normalizeChemicalKey(getManufacturerName(b.item.manufacturer)) === manufacturerKey ? 0 : 1;
+                      return aMatch - bMatch;
+                  });
+              if (candidates.length > 0) {
+                  const { item, index } = candidates[0];
+                  const itemFactor = getUnitInfo(item.unit).factor;
+                  nextInv[index] = { ...item, amount: roundQty(Number(item.amount) + allocBase / itemFactor) };
+              } else {
+                  nextInv.push({
+                      id: `ROLLBACK_${Date.now()}_${nextInv.length}`,
+                      storage: req.storage,
+                      shelf: allocation.shelf || '미지정',
+                      chemicalName: req.chemicalName,
+                      type: req.chemType || '미지정',
+                      amount: allocBase,
+                      unit: reqBase,
+                      manufacturer: getManufacturerName(req.manufacturer),
+                      labName: req.labName,
+                      cas: req.cas || '-',
+                      bottleSize: roundQty(Number(req.bottleSize || 0) * reqFactor),
+                      bottleUnit: req.bottleUnit || '',
+                  });
+              }
+          }
+      });
+      return nextInv;
+  };
+
   const recycleRequestToPending = async (req) => {
       if (!req?.id) return;
       const requestActionKey = String(req.id);
@@ -1946,10 +2313,6 @@ export default function App() {
       }
       requestActionLocksRef.current.add(requestActionKey);
       try {
-          const rollbackAmount = Number(req.amount);
-          const rollbackAllocations = Array.isArray(req.shelfAllocations) && req.shelfAllocations.length > 0
-              ? req.shelfAllocations
-              : [{ shelf: req.shelf || '미지정', amount: rollbackAmount }];
           const updated = {
               ...req,
               status: 'PENDING',
@@ -1958,53 +2321,7 @@ export default function App() {
           };
           delete updated.processedAt;
 
-          const buildRolledBackInventory = () => {
-              let newInv = inventory.map(item => ({ ...item, amount: Number(item.amount) }));
-              if (req.status !== 'APPROVED') return newInv;
-
-              if (req.type === 'IN') {
-                  rollbackAllocations.forEach(allocation => {
-                      newInv = newInv.map(item => {
-                          if (
-                              item.storage === req.storage &&
-                              (item.shelf || '미지정') === (allocation.shelf || '미지정') &&
-                              item.chemicalName === req.chemicalName &&
-                              item.labName === req.labName &&
-                              item.manufacturer === req.manufacturer
-                          ) {
-                              return { ...item, amount: Number(item.amount) - Number(allocation.amount) };
-                          }
-                          return item;
-                      }).filter(item => Number(item.amount) > 0);
-                  });
-              } else {
-                  rollbackAllocations.forEach(allocation => {
-                      const idx = newInv.findIndex(item =>
-                          item.storage === req.storage &&
-                          (item.shelf || '미지정') === (allocation.shelf || '미지정') &&
-                          item.chemicalName === req.chemicalName &&
-                          item.labName === req.labName
-                      );
-                      if (idx >= 0) {
-                          newInv[idx] = { ...newInv[idx], amount: Number(newInv[idx].amount) + Number(allocation.amount) };
-                      } else {
-                          newInv.push({
-                              id: `ROLLBACK_${Date.now()}_${allocation.shelf}`,
-                              storage: req.storage,
-                              shelf: allocation.shelf || '미지정',
-                              chemicalName: req.chemicalName,
-                              type: req.chemType || '미지정',
-                              amount: Number(allocation.amount),
-                              unit: req.unit,
-                              manufacturer: req.manufacturer || '',
-                              labName: req.labName,
-                              cas: req.cas || '-'
-                          });
-                      }
-                  });
-              }
-              return newInv;
-          };
+          const buildRolledBackInventory = () => buildRollbackInventory(req);
 
           const rolledBackInventory = buildRolledBackInventory();
 
@@ -2025,17 +2342,17 @@ export default function App() {
               const nextMap = new Map(rolledBackInventory.filter(item => !String(item.id).startsWith('ROLLBACK_')).map(item => [String(item.id), Number(item.amount)]));
 
               inventory.forEach((item) => {
-                  const currentAmount = Number(item.amount);
-                  const newAmount = nextMap.has(String(item.id)) ? Number(nextMap.get(String(item.id))) : 0;
+                  const currentAmount = roundQty(item.amount);
+                  const newAmount = nextMap.has(String(item.id)) ? roundQty(nextMap.get(String(item.id))) : 0;
                   if (newAmount === currentAmount) return;
-                  const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'inventory', item.id);
-                  if (newAmount <= 0) batch.delete(docRef);
-                  else batch.update(docRef, { amount: newAmount });
+                  const targetDocRef = docRef('inventory', item.id);
+                  if (newAmount <= 0) batch.delete(targetDocRef);
+                  else batch.update(targetDocRef, { amount: newAmount });
               });
 
               rolledBackInventory.filter(item => String(item.id).startsWith('ROLLBACK_')).forEach((item) => {
-                  const docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory'));
-                  batch.set(docRef, {
+                  const targetDocRef = doc(colRef('inventory'));
+                  batch.set(targetDocRef, {
                       storage: item.storage,
                       shelf: item.shelf,
                       chemicalName: item.chemicalName,
@@ -2048,7 +2365,7 @@ export default function App() {
                   });
               });
 
-              batch.update(doc(db, 'artifacts', appId, 'public', 'data', 'requests', req.id), {
+              batch.update(docRef('requests', req.id), {
                   status: 'PENDING',
                   recycledAt: updated.recycledAt,
                   processedAt: deleteField(),
@@ -2056,11 +2373,11 @@ export default function App() {
               });
 
               historyDocIds.forEach((historyId) => {
-                  batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'history', historyId));
+                  batch.delete(docRef('history', historyId));
               });
 
               await batch.commit();
-              setInventory(rolledBackInventory);
+              // 재고 화면은 실시간 연결이 서버 값으로 자동 갱신 (임시 id 행이 남지 않도록 직접 덮어쓰지 않음)
               setRequests(prev => prev.map(r => r.id === req.id ? updated : r));
               setHistory(prev => prev.filter(h => h.originalReqId !== req.id));
               invalidateLiveFetchCaches();
@@ -2082,61 +2399,8 @@ export default function App() {
         return;
     }
 
-    const rollbackAmount = Number(req.amount);
-    const rollbackAllocations = Array.isArray(req.shelfAllocations) && req.shelfAllocations.length > 0
-        ? req.shelfAllocations
-        : [{ shelf: req.shelf || '미지정', amount: rollbackAmount }];
 
-    const buildDeletedInventory = () => {
-        let nextInventory = inventory.map(item => ({ ...item, amount: Number(item.amount) }));
-        if (req.status !== 'APPROVED' || req.inventoryLocked) return nextInventory;
-
-        if (req.type === 'IN') {
-            rollbackAllocations.forEach(allocation => {
-                nextInventory = nextInventory.map(item => {
-                    if (
-                        item.storage === req.storage &&
-                        (item.shelf || '미지정') === (allocation.shelf || '미지정') &&
-                        item.chemicalName === req.chemicalName &&
-                        item.labName === req.labName &&
-                        item.manufacturer === req.manufacturer
-                    ) {
-                        return { ...item, amount: Number(item.amount) - Number(allocation.amount) };
-                    }
-                    return item;
-                }).filter(item => Number(item.amount) > 0);
-            });
-        } else {
-            rollbackAllocations.forEach(allocation => {
-                const targetIdx = nextInventory.findIndex(item =>
-                    item.storage === req.storage &&
-                    (item.shelf || '미지정') === (allocation.shelf || '미지정') &&
-                    item.chemicalName === req.chemicalName &&
-                    item.labName === req.labName
-                );
-                if (targetIdx !== -1) {
-                    nextInventory[targetIdx] = {
-                        ...nextInventory[targetIdx],
-                        amount: Number(nextInventory[targetIdx].amount) + Number(allocation.amount)
-                    };
-                } else {
-                    nextInventory.push({
-                        id: `ROLLBACK_${Date.now()}_${allocation.shelf || '미지정'}`,
-                        storage: req.storage,
-                        shelf: allocation.shelf || '미지정',
-                        chemicalName: req.chemicalName,
-                        type: req.chemType || '미지정',
-                        amount: Number(allocation.amount),
-                        unit: req.unit,
-                        manufacturer: req.manufacturer || '',
-                        labName: req.labName,
-                        cas: req.cas || '-'
-                    });
-                }
-            });
-        }
-        return nextInventory;
-    };
+    const buildDeletedInventory = () => buildRollbackInventory(req);
 
     const executePendingDelete = async () => {
         const nextRequests = requests.filter(r => r.id !== req.id);
@@ -2151,16 +2415,16 @@ export default function App() {
         try {
             const historyDocIds = await fetchHistoryDocIdsByOriginalReqId(req.id);
             const batch = writeBatch(db);
-            batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'requests', req.id));
+            batch.delete(docRef('requests', req.id));
             historyDocIds.forEach((historyId) => {
-                batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'history', historyId));
+                batch.delete(docRef('history', historyId));
             });
             await batch.commit();
             setRequests(nextRequests);
             setHistory(nextHistory);
             invalidateLiveFetchCaches();
             showAlert('성공', '대기 중 신청이 삭제되었습니다.');
-        } catch(e) {
+        } catch (e) {
             console.error(e);
             showAlert("오류", "삭제 실패");
         }
@@ -2185,16 +2449,16 @@ export default function App() {
                 const nextMap = new Map(nextInventory.filter(item => !String(item.id).startsWith('ROLLBACK_')).map(item => [String(item.id), Number(item.amount)]));
 
                 inventory.forEach((item) => {
-                    const currentAmount = Number(item.amount);
-                    const newAmount = nextMap.has(String(item.id)) ? Number(nextMap.get(String(item.id))) : 0;
+                    const currentAmount = roundQty(item.amount);
+                    const newAmount = nextMap.has(String(item.id)) ? roundQty(nextMap.get(String(item.id))) : 0;
                     if (newAmount === currentAmount) return;
-                    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'inventory', item.id);
-                    if (newAmount <= 0) batch.delete(docRef);
-                    else batch.update(docRef, { amount: newAmount });
+                    const targetDocRef = docRef('inventory', item.id);
+                    if (newAmount <= 0) batch.delete(targetDocRef);
+                    else batch.update(targetDocRef, { amount: newAmount });
                 });
 
                 nextInventory.filter(item => String(item.id).startsWith('ROLLBACK_')).forEach(item => {
-                    batch.set(doc(collection(db, 'artifacts', appId, 'public', 'data', 'inventory')), {
+                    batch.set(doc(colRef('inventory')), {
                         storage: item.storage,
                         shelf: item.shelf || '미지정',
                         chemicalName: item.chemicalName,
@@ -2208,12 +2472,12 @@ export default function App() {
                 });
             }
 
-            batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'requests', req.id));
+            batch.delete(docRef('requests', req.id));
             historyDocIds.forEach((historyId) => {
-                batch.delete(doc(db, 'artifacts', appId, 'public', 'data', 'history', historyId));
+                batch.delete(docRef('history', historyId));
             });
             await batch.commit();
-            setInventory(nextInventory.filter(item => Number(item.amount) > 0));
+            // 재고 화면은 실시간 연결이 서버 값으로 자동 갱신 (임시 id 행이 남지 않도록 직접 덮어쓰지 않음)
             setRequests(nextRequests);
             setHistory(nextHistory);
             invalidateLiveFetchCaches();
@@ -2245,8 +2509,8 @@ export default function App() {
           if (!newLabData.name) return showAlert("오류", "실험실명을 입력하세요.");
           if (isDemoMode) setLabs(prev => [...prev, { id: String(Date.now()), ...newLabData }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
           else {
-              const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'labs'), newLabData);
-              setLabs(prev => [...prev, { id: docRef.id, ...newLabData }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
+              const targetDocRef = await addDoc(colRef('labs'), newLabData);
+              setLabs(prev => [...prev, { id: targetDocRef.id, ...newLabData }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
               staticDataLoadedRef.current = true;
           }
           setNewLabData({ name: '', loc: '', ext: '', storage: '제1공학관' });
@@ -2254,8 +2518,8 @@ export default function App() {
           if (!newChemData.name) return showAlert("오류", "물질명을 입력하세요.");
           if (isDemoMode) setChemicals(prev => [...prev, { id: String(Date.now()), ...newChemData }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
           else {
-              const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'chemicals'), newChemData);
-              setChemicals(prev => [...prev, { id: docRef.id, ...newChemData }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
+              const targetDocRef = await addDoc(colRef('chemicals'), newChemData);
+              setChemicals(prev => [...prev, { id: targetDocRef.id, ...newChemData }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
               staticDataLoadedRef.current = true;
           }
           setNewChemData({ cas: '', name: '', type: '1석유류(비)' });
@@ -2265,13 +2529,14 @@ export default function App() {
           if (manufacturers.some(m => normalizeChemicalKey(getManufacturerName(m)) === normalizeChemicalKey(normalizedManufacturer))) return showAlert("오류", "이미 존재합니다.");
           if (isDemoMode) setManufacturers(prev => [...prev, { id: String(Date.now()), name: normalizedManufacturer }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
           else {
-              const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'manufacturers'), { name: normalizedManufacturer });
-              setManufacturers(prev => [...prev, { id: docRef.id, name: normalizedManufacturer }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
+              const targetDocRef = await addDoc(colRef('manufacturers'), { name: normalizedManufacturer });
+              setManufacturers(prev => [...prev, { id: targetDocRef.id, name: normalizedManufacturer }].sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko', { numeric: true })));
               staticDataLoadedRef.current = true;
           }
           setNewManufacturer('');
       }
       setMasterAddModal({ isOpen: false, type: '' });
+      await bumpMasterVersion();
       showAlert("성공", "저장되었습니다.");
     } catch (e) {
       showAlert("오류", "저장 실패: " + e.message);
@@ -2289,151 +2554,24 @@ export default function App() {
           }
           try {
               const colName = type === 'lab' ? 'labs' : type === 'chemical' ? 'chemicals' : 'manufacturers';
-              await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', colName, idOrValue));
+              await deleteDoc(docRef(colName, idOrValue));
               if (type === 'lab') setLabs(prev => prev.filter(l => l.id !== idOrValue));
               if (type === 'chemical') setChemicals(prev => prev.filter(c => c.id !== idOrValue));
               if (type === 'manufacturer') setManufacturers(prev => prev.filter(m => m.id !== idOrValue));
               staticDataLoadedRef.current = true;
+              await bumpMasterVersion();
               showAlert("성공", "삭제되었습니다.");
-          } catch(e) {
+          } catch {
               showAlert("오류", "삭제 실패");
           }
       });
   };
 
-  // --- 반출입 일괄 등록 ---
-  const handleBulkImportFile = async (file) => {
-    try {
-      const rows = await parseFileToRows(file);
-      const UNITS = ['L', 'kg', 'mL', 'g', 'Can', 'Bottle'];
-      const STORAGES = ['제1공학관', '제1과학기술관', '동물실험동'];
-      const parsed = [];
-      const errors = [];
-
-      rows.forEach((parts, idx) => {
-        const rowNum = idx + 2;
-        const type         = String(parts[0] || '').trim().toUpperCase();
-        const storage      = String(parts[1] || '').trim();
-        const labName      = String(parts[2] || '').trim();
-        const chemicalName = String(parts[3] || '').trim();
-        const amount       = parseFloat(String(parts[4] || '').trim());
-        const unit         = String(parts[5] || 'L').trim();
-        // 새 컬럼: 병수(6), 병단위(7) → 기존 파일 호환(6=제조사, 7=신청자)
-        const col6         = String(parts[6] || '').trim();
-        const col7         = String(parts[7] || '').trim();
-        const col8         = String(parts[8] || '').trim();
-        const col9         = String(parts[9] || '').trim();
-        // 병수/병단위 자동 감지
-        const BOTTLE_UNITS = ['병','캔','개','팩','박스'];
-        let bottleCount = 0, bottleUnit = '', manufacturer = '';
-        if (parts.length >= 10) {
-          // 10컬럼 이상: 유형,저장소,실험실명,물질명,수량,단위,병수,병단위,제조사,(구형)신청자
-          bottleCount   = isNaN(Number(col6)) ? 0 : Number(col6);
-          bottleUnit    = BOTTLE_UNITS.includes(col7) ? col7 : '';
-          manufacturer  = col8;
-        } else {
-          // 8컬럼 구형: 유형,저장소,실험실명,물질명,수량,단위,제조사,(구형)신청자
-          manufacturer  = col6;
-        }
-
-        const rowErrors = [];
-        if (!['IN','OUT'].includes(type)) rowErrors.push(`유형(IN/OUT) 오류`);
-        if (!STORAGES.includes(storage)) rowErrors.push(`저장소 오류: "${storage}"`);
-        if (!labName) rowErrors.push(`실험실명 누락`);
-        if (!chemicalName) rowErrors.push(`물질명 누락`);
-        if (isNaN(amount) || amount <= 0) rowErrors.push(`수량 오류: "${parts[4]}"`);
-        if (!UNITS.includes(unit) && !['L','mL','kg','g'].includes(unit)) rowErrors.push(`단위 오류(${UNITS.join('/')})`);
-
-        const chem = findChemicalByAnyName(chemicalName);
-        const lab = labs.find(l => l.name === labName);
-        const ext = lab ? lab.ext : '';
-        const calcBottleSize = bottleCount > 0 && amount > 0 ? amount / bottleCount : 0;
-
-        if (rowErrors.length > 0) {
-          errors.push({ rowNum, errors: rowErrors, data: parts });
-        } else {
-          parsed.push({
-            _rowNum: rowNum, _valid: true,
-            type, storage, labName, ext, chemicalName: chem ? getPreferredChemicalLabel(chem.name) : chemicalName,
-            chemType: normalizeChemicalType(chem ? chem.type : '미지정') || '미지정',
-            cas: chem ? chem.cas : '-',
-            amount: String(amount), unit,
-            bottleCount: bottleCount > 0 ? String(bottleCount) : '',
-            bottleUnit: bottleUnit,
-            bottleSize: calcBottleSize,
-            manufacturer,
-            shelf: '미지정',
-          });
-        }
-      });
-
-      setBulkImportRows(parsed);
-      setBulkImportErrors(errors);
-    } catch(err) {
-      showAlert("오류", "파일 읽기 실패: " + err.message);
-    }
-  };
-
-  const handleBulkImportSubmit = async () => {
-    if (bulkImportRows.length === 0) {
-      showAlert("안내", "등록할 데이터가 없습니다.");
-      return;
-    }
-    let successCount = 0;
-    // ✅ 실패 건수를 별도 추적
-    let failCount = 0;
-    for (const row of bulkImportRows) {
-      const newRequest = {
-        createdAt: Date.now() + successCount,
-        status: 'PENDING',
-        date: getTodayString(),
-        // ✅ actionDate 누락 수정
-        actionDate: getTodayString(),
-        type: row.type,
-        storage: row.storage,
-        labName: row.labName,
-        ext: row.ext,
-        chemicalName: row.chemicalName,
-        chemType: row.chemType,
-        cas: row.cas,
-        // ✅ amount 숫자 저장 통일
-        amount: parseFloat(row.amount) || 0,
-        unit: row.unit,
-        bottleSize: parseFloat(row.bottleSize) || 0,
-        bottleUnit: row.bottleUnit || '',
-        bottleCount: row.bottleCount || '',
-        manufacturer: row.manufacturer,
-        shelf: row.shelf,
-      };
-      try {
-        if (isDemoMode) {
-          setRequests(prev => [{ ...newRequest, id: Date.now() + successCount }, ...prev]);
-        } else {
-          await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'requests'), newRequest);
-        }
-        successCount++;
-      } catch(e) {
-        console.error('일괄 등록 실패', e);
-        // ✅ 실패 건수 누적
-        failCount++;
-      }
-    }
-    setBulkImportModal(false);
-    setBulkImportRows([]);
-    setBulkImportErrors([]);
-    // ✅ 성공/실패 건수 모두 표시
-    if (failCount > 0) {
-      showAlert("완료 (일부 실패)", `${successCount}건 등록 완료, ${failCount}건 저장 실패.\n실패 항목은 다시 시도해주세요.`);
-    } else {
-      showAlert("완료", `${successCount}건이 신청 대기 목록에 등록되었습니다.`);
-    }
-    navigateTo('my_requests');
-  };
-
   // --- 재고 병/캔 단위 편집 저장 ---
   const handleSaveInvBottleUnit = async () => {
     if (!invEditModal) return;
-    const { id, bottleSize, bottleUnit } = invEditModal;
+    const { id, bottleUnit } = invEditModal;
+    const bottleSize = roundQty(invEditModal.bottleSize);
     if (isDemoMode) {
       setInventory(prev => prev.map(i => i.id === id ? { ...i, bottleSize: bottleSize || 0, bottleUnit: bottleUnit || '' } : i));
       setInvEditModal(null);
@@ -2441,13 +2579,13 @@ export default function App() {
       return;
     }
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', id), {
+      await updateDoc(docRef('inventory', id), {
         bottleSize: bottleSize || 0,
         bottleUnit: bottleUnit || ''
       });
       setInvEditModal(null);
       showAlert("성공", "병/캔 단위 설정이 저장되었습니다.");
-    } catch(e) {
+    } catch (e) {
       showAlert("오류", "저장 실패: " + e.message);
     }
   };
@@ -2479,7 +2617,7 @@ export default function App() {
     }
 
     const matchedChemical = findChemicalByAnyName(inventoryEditModal.chemicalName);
-    const normalizedAmount = Number(inventoryEditModal.amount);
+    const normalizedAmount = roundQty(inventoryEditModal.amount);
     const normalizedStorage = String(inventoryEditModal.storage || '').trim();
     const normalizedLabName = String(inventoryEditModal.labName || '').trim();
     const normalizedShelf = String(inventoryEditModal.shelf || '').trim() || '미지정';
@@ -2489,14 +2627,17 @@ export default function App() {
     const normalizedType = normalizeChemicalType(inventoryEditModal.chemType || matchedChemical?.type || sourceItem.chemType || sourceItem.type || '') || '미지정';
     const normalizedCas = String(matchedChemical?.cas || inventoryEditModal.cas || sourceItem.cas || '-').trim() || '-';
     const reason = String(inventoryEditModal.reason || '').trim();
-    const bottleSize = Number(sourceItem.bottleSize || inventoryEditModal.bottleSize || 0);
 
     if (!normalizedStorage || !normalizedLabName || !normalizedChemicalName) {
       showAlert('오류', '저장소, 실험실, 물질명은 필수입니다.');
       return;
     }
-    if (!Number.isFinite(normalizedAmount) || normalizedAmount < 0) {
+    if (!Number.isFinite(Number(inventoryEditModal.amount)) || normalizedAmount < 0) {
       showAlert('오류', '수량은 0 이상의 숫자여야 합니다.');
+      return;
+    }
+    if (!QTY_UNITS.includes(normalizedUnit)) {
+      showAlert('오류', `단위는 ${QTY_UNITS.join(', ')} 중 하나여야 합니다.`);
       return;
     }
 
@@ -2511,7 +2652,6 @@ export default function App() {
       cas: normalizedCas,
       amount: normalizedAmount,
       unit: normalizedUnit,
-      bottleCount: bottleSize > 0 && normalizedAmount > 0 ? String(Math.round(normalizedAmount / bottleSize)) : '',
       lastEditedAt: Date.now(),
       lastEditedBy: currentUser || 'admin',
       lastEditReason: reason || '재고 정보 정정',
@@ -2536,7 +2676,7 @@ export default function App() {
       if (isDemoMode) {
         setInventory(prev => prev.map(item => item.id === inventoryEditModal.id ? { ...item, ...patch } : item));
       } else {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', inventoryEditModal.id), patch);
+        await updateDoc(docRef('inventory', inventoryEditModal.id), patch);
         setInventory(prev => prev.map(item => item.id === inventoryEditModal.id ? { ...item, ...patch } : item));
       }
 
@@ -2549,8 +2689,25 @@ export default function App() {
     }
   };
 
+  // 재고 보정·선반 이동을 반출입 기록(history)에 남기기 위한 기록 항목
+  const buildInventoryLogEntry = (item, extra = {}) => ({
+    storage: item.storage || '',
+    labName: item.labName || '',
+    shelf: item.shelf || '미지정',
+    chemicalName: item.chemicalName || '',
+    chemType: getResolvedChemicalType(item, chemicals),
+    cas: item.cas || '-',
+    manufacturer: getManufacturerName(item.manufacturer),
+    unit: item.unit || 'L',
+    actionDate: getTodayString(),
+    processedAt: Date.now(),
+    status: 'DONE',
+    processedBy: auth?.currentUser?.email || currentUser || 'admin',
+    ...extra,
+  });
+
   const openInventoryAdjustModal = (item) => {
-    const currentAmount = Number(item.amount || 0);
+    const currentAmount = roundQty(item.amount || 0);
     setInventoryAdjustModal({
       ...item,
       currentAmount,
@@ -2563,47 +2720,62 @@ export default function App() {
   const handleQuickInventoryAdjust = async () => {
     if (!inventoryAdjustModal || isSubmitting) return;
 
-    const currentAmount = Number(inventoryAdjustModal.currentAmount ?? inventoryAdjustModal.amount ?? 0);
-    const actualAmount = Number(inventoryAdjustModal.actualAmount);
+    const currentAmount = roundQty(inventoryAdjustModal.currentAmount ?? inventoryAdjustModal.amount ?? 0);
+    const actualAmount = roundQty(inventoryAdjustModal.actualAmount);
     const normalizedType = normalizeChemicalType(inventoryAdjustModal.chemType) || getResolvedChemicalType(inventoryAdjustModal, chemicals);
-    const delta = Number((actualAmount - currentAmount).toFixed(4));
+    const delta = roundQty(actualAmount - currentAmount);
     const reason = String(inventoryAdjustModal.reason || '').trim();
+    const unit = inventoryAdjustModal.unit || 'L';
 
-    if (!Number.isFinite(actualAmount) || actualAmount < 0) {
+    if (String(inventoryAdjustModal.actualAmount).trim() === '' || !Number.isFinite(Number(inventoryAdjustModal.actualAmount)) || actualAmount < 0) {
       showAlert('오류', '실재고 수량은 0 이상의 숫자여야 합니다.');
       return;
     }
-    if (Math.abs(delta) > 0.000001 && !reason) {
+    if (delta === 0) {
+      showAlert('안내', '현재 재고와 같습니다. 변경할 내용이 없습니다.');
+      return;
+    }
+    if (!reason) {
       showAlert('오류', '재고 변경 사유를 입력해주세요.');
       return;
     }
-
-    const nextBottleCount = inventoryAdjustModal.bottleSize > 0 && actualAmount > 0
-      ? String(Math.round(actualAmount / inventoryAdjustModal.bottleSize))
-      : '';
 
     const patch = {
       amount: actualAmount,
       type: normalizedType,
       chemType: normalizedType,
-      bottleCount: nextBottleCount,
       lastAdjustedAt: Date.now(),
-      lastAdjustedBy: currentUser || 'admin',
-      lastAdjustedReason: reason || '실사 재고 일치 처리',
+      lastAdjustedBy: auth?.currentUser?.email || currentUser || 'admin',
+      lastAdjustedReason: reason,
       lastAdjustedDelta: delta,
     };
+    // ✅ 보정 이력을 반출입 기록에 누적 (예전에는 '최근 1건'만 남고 덮어써졌음)
+    const logEntry = buildInventoryLogEntry({ ...inventoryAdjustModal, chemType: normalizedType }, {
+      type: 'ADJUST',
+      amount: delta,
+      beforeAmount: currentAmount,
+      afterAmount: actualAmount,
+      reason,
+      inventoryId: inventoryAdjustModal.id,
+    });
 
     setIsSubmitting(true);
     try {
       if (isDemoMode) {
-        setInventory(prev => prev.map(item => item.id === inventoryAdjustModal.id ? { ...item, ...patch } : item));
+        setHistory(prev => [{ ...logEntry, id: `ADJ_${Date.now()}` }, ...prev]);
       } else {
-        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'inventory', inventoryAdjustModal.id), patch);
-        setInventory(prev => prev.map(item => item.id === inventoryAdjustModal.id ? { ...item, ...patch } : item));
+        const batch = writeBatch(db);
+        batch.update(docRef('inventory', inventoryAdjustModal.id), patch);
+        const histRef = doc(colRef('history'));
+        batch.set(histRef, logEntry);
+        await batch.commit();
+        setHistory(prev => [{ ...logEntry, id: histRef.id }, ...prev]);
       }
+      setInventory(prev => prev.map(item => item.id === inventoryAdjustModal.id ? { ...item, ...patch } : item));
+      invalidateLiveFetchCaches();
 
       setInventoryAdjustModal(null);
-      showAlert('완료', `재고를 ${currentAmount}${inventoryAdjustModal.unit || 'L'} → ${actualAmount}${inventoryAdjustModal.unit || 'L'}로 보정했습니다.`);
+      showAlert('완료', `재고를 ${formatQty(currentAmount)}${unit} → ${formatQty(actualAmount)}${unit}로 보정했습니다.\n보정 내역은 반출입 기록에도 남습니다.`);
     } catch (e) {
       showAlert('오류', '재고 보정 저장 실패: ' + e.message);
     } finally {
@@ -2611,12 +2783,178 @@ export default function App() {
     }
   };
 
+  // ──────────────────────────────────────────────────────────
+  // 선반 이동: 전체 또는 일부 수량을 다른 선반으로 옮김
+  //  - 옮길 선반에 같은 물질(같은 실험실·제조사)이 있으면 자동으로 합침
+  //  - 이동 내역은 반출입 기록에 '선반 이동'으로 남음
+  // ──────────────────────────────────────────────────────────
+  const findShelfMoveTarget = (item, targetShelf) => {
+    const shelfKey = String(targetShelf || '').trim() || '미지정';
+    return inventory.find(other =>
+      other.id !== item.id &&
+      other.storage === item.storage &&
+      other.labName === item.labName &&
+      (other.shelf || '미지정') === shelfKey &&
+      normalizeChemicalKey(other.chemicalName) === normalizeChemicalKey(item.chemicalName) &&
+      normalizeChemicalKey(getManufacturerName(other.manufacturer)) === normalizeChemicalKey(getManufacturerName(item.manufacturer)) &&
+      getUnitInfo(other.unit).base === getUnitInfo(item.unit).base
+    ) || null;
+  };
+
+  const openShelfMoveModal = (item) => {
+    setShelfMoveModal({ item, targetShelf: '', moveAmount: String(roundQty(item.amount)), reason: '' });
+  };
+
+  const handleShelfMove = async () => {
+    if (!shelfMoveModal || isSubmitting) return;
+    const { item } = shelfMoveModal;
+    const sourceShelf = item.shelf || '미지정';
+    const targetShelf = String(shelfMoveModal.targetShelf || '').trim();
+    const sourceAmount = roundQty(item.amount);
+    const moveAmount = roundQty(shelfMoveModal.moveAmount);
+    const unit = item.unit || 'L';
+    const reason = String(shelfMoveModal.reason || '').trim();
+
+    if (!targetShelf) {
+      showAlert('안내', '옮길 선반을 입력해주세요.');
+      return;
+    }
+    if (targetShelf === sourceShelf) {
+      showAlert('안내', '현재 선반과 같은 선반입니다. 다른 선반을 입력해주세요.');
+      return;
+    }
+    if (!(moveAmount > 0)) {
+      showAlert('안내', '옮길 수량을 입력해주세요.');
+      return;
+    }
+    if (moveAmount > sourceAmount) {
+      showAlert('안내', `옮길 수량(${formatQty(moveAmount)}${unit})이 현재 재고(${formatQty(sourceAmount)}${unit})보다 많습니다.`);
+      return;
+    }
+
+    const target = findShelfMoveTarget(item, targetShelf);
+    const remainingSource = roundQty(sourceAmount - moveAmount);
+    const moveForTarget = target
+      ? roundQty(moveAmount * getUnitInfo(unit).factor / getUnitInfo(target.unit).factor)
+      : moveAmount;
+    const newTargetAmount = target ? roundQty(Number(target.amount) + moveForTarget) : moveAmount;
+
+    const newRow = {
+      storage: item.storage,
+      labName: item.labName,
+      shelf: targetShelf,
+      chemicalName: item.chemicalName,
+      type: item.type || item.chemType || getResolvedChemicalType(item, chemicals),
+      chemType: item.chemType || item.type || getResolvedChemicalType(item, chemicals),
+      cas: item.cas || '-',
+      manufacturer: getManufacturerName(item.manufacturer),
+      amount: moveAmount,
+      unit,
+      bottleSize: Number(item.bottleSize) || 0,
+      bottleUnit: item.bottleUnit || '',
+    };
+    const logEntry = buildInventoryLogEntry(item, {
+      type: 'MOVE',
+      shelf: `${sourceShelf} → ${targetShelf}`,
+      fromShelf: sourceShelf,
+      toShelf: targetShelf,
+      amount: moveAmount,
+      reason: reason || '선반 이동',
+      inventoryId: item.id,
+    });
+
+    const applyLocal = (newRowId, historyId) => {
+      setInventory(prev => {
+        let next = prev
+          .map(row => {
+            if (row.id === item.id) return { ...row, amount: remainingSource };
+            if (target && row.id === target.id) return { ...row, amount: newTargetAmount };
+            return row;
+          })
+          .filter(row => !(row.id === item.id && remainingSource <= 0));
+        if (!target && !next.some(row => row.id === newRowId)) next = [...next, { ...newRow, id: newRowId }];
+        return next;
+      });
+      setHistory(prev => [{ ...logEntry, id: historyId }, ...prev]);
+    };
+
+    setIsSubmitting(true);
+    try {
+      if (isDemoMode) {
+        applyLocal(`MOVE_${Date.now()}`, `MOVE_LOG_${Date.now()}`);
+      } else {
+        const inventoryCol = colRef('inventory');
+        const sourceRef = docRef('inventory', item.id);
+        const targetRef = target ? docRef('inventory', target.id) : doc(inventoryCol);
+        const histRef = doc(colRef('history'));
+
+        await runTransaction(db, async (tx) => {
+          const sourceSnap = await tx.get(sourceRef);
+          const targetSnap = target ? await tx.get(targetRef) : null;
+          if (!sourceSnap.exists() || roundQty(sourceSnap.data()?.amount) !== sourceAmount) throw new Error('STALE_INVENTORY');
+          if (target && (!targetSnap.exists() || roundQty(targetSnap.data()?.amount) !== roundQty(target.amount))) throw new Error('STALE_INVENTORY');
+
+          if (remainingSource <= 0) tx.delete(sourceRef);
+          else tx.update(sourceRef, { amount: remainingSource });
+
+          if (target) tx.update(targetRef, { amount: newTargetAmount });
+          else tx.set(targetRef, newRow);
+
+          tx.set(histRef, logEntry);
+        });
+        applyLocal(targetRef.id, histRef.id);
+      }
+      invalidateLiveFetchCaches();
+      setShelfMoveModal(null);
+      showAlert('완료', `${item.chemicalName} ${formatQty(moveAmount)}${unit}을(를) ${sourceShelf} → ${targetShelf} 선반으로 옮겼습니다.${target ? '\n같은 물질이 있던 선반이라 수량을 합쳤습니다.' : ''}`);
+    } catch (e) {
+      console.error(e);
+      if (e?.message === 'STALE_INVENTORY') {
+        showAlert('안내', '그사이 재고가 다른 곳에서 변경되었습니다. 화면이 최신 재고로 갱신되면 다시 시도해주세요.');
+      } else {
+        showAlert('오류', '선반 이동 저장 실패: ' + (e?.message || ''));
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // ✅ 예전 데이터에 남아 있는 소수점 오차(예: 0.30000000000000004)를 한 번에 정리
+  const inventoryRoundingTargets = useMemo(
+    () => inventory.filter(item => Number.isFinite(Number(item.amount)) && roundQty(item.amount) !== Number(item.amount)),
+    [inventory]
+  );
+
+  const handleCleanupInventoryRounding = () => {
+    const targets = inventoryRoundingTargets;
+    if (targets.length === 0) return;
+    showConfirm('소수점 오차 정리', `재고 ${targets.length}건의 수량을 소수 셋째 자리로 정리합니다.\n(예: 0.30000000000000004 → 0.3) 진행하시겠습니까?`, async () => {
+      if (isDemoMode) {
+        setInventory(prev => prev.map(item => ({ ...item, amount: roundQty(item.amount) })));
+        return;
+      }
+      try {
+        for (let i = 0; i < targets.length; i += 400) {
+          const batch = writeBatch(db);
+          targets.slice(i, i + 400).forEach(item => {
+            batch.update(docRef('inventory', item.id), { amount: roundQty(item.amount) });
+          });
+          await batch.commit();
+        }
+        setInventory(prev => prev.map(item => ({ ...item, amount: roundQty(item.amount) })));
+        showAlert('완료', `재고 ${targets.length}건의 수량을 정리했습니다.`);
+      } catch (e) {
+        showAlert('오류', '정리 중 오류가 발생했습니다: ' + e.message);
+      }
+    });
+  };
+
 
   const renderInventoryAdjustModal = () => {
     if (!inventoryAdjustModal) return null;
-    const currentAmount = Number(inventoryAdjustModal.currentAmount ?? inventoryAdjustModal.amount ?? 0);
-    const actualAmount = Number(inventoryAdjustModal.actualAmount || 0);
-    const delta = Number.isFinite(actualAmount) ? Number((actualAmount - currentAmount).toFixed(4)) : 0;
+    const currentAmount = roundQty(inventoryAdjustModal.currentAmount ?? inventoryAdjustModal.amount ?? 0);
+    const actualAmount = roundQty(inventoryAdjustModal.actualAmount || 0);
+    const delta = roundQty(actualAmount - currentAmount);
     const hasBottlePreset = Number(inventoryAdjustModal.bottleSize) > 0;
 
     return (
@@ -2638,7 +2976,7 @@ export default function App() {
             </div>
             <div className="rounded-xl border bg-blue-50 p-4">
               <div className="text-xs font-bold text-blue-700">현재 전산 재고</div>
-              <div className="mt-1 text-2xl font-bold text-blue-700">{currentAmount}{inventoryAdjustModal.unit || 'L'}</div>
+              <div className="mt-1 text-2xl font-bold text-blue-700">{formatQty(currentAmount)}{inventoryAdjustModal.unit || 'L'}</div>
               <div className="mt-1 text-xs text-blue-600">{inventoryAdjustModal.manufacturer || '-'} · {inventoryAdjustModal.chemType || '미지정'}</div>
             </div>
           </div>
@@ -2665,16 +3003,16 @@ export default function App() {
               <button type="button" onClick={() => setInventoryAdjustModal(prev => ({ ...prev, actualAmount: '0' }))} className="px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 text-rose-600 text-sm font-bold hover:bg-rose-100">0으로 정리</button>
               {hasBottlePreset && (
                 <>
-                  <button type="button" onClick={() => setInventoryAdjustModal(prev => ({ ...prev, actualAmount: String(Math.max(0, currentAmount - Number(prev.bottleSize || 0))) }))} className="px-3 py-2 rounded-lg border bg-white text-slate-600 text-sm font-bold hover:bg-slate-50">-1 {inventoryAdjustModal.bottleUnit || '병'}</button>
-                  <button type="button" onClick={() => setInventoryAdjustModal(prev => ({ ...prev, actualAmount: String(currentAmount + Number(prev.bottleSize || 0)) }))} className="px-3 py-2 rounded-lg border bg-white text-slate-600 text-sm font-bold hover:bg-slate-50">+1 {inventoryAdjustModal.bottleUnit || '병'}</button>
+                  <button type="button" onClick={() => setInventoryAdjustModal(prev => ({ ...prev, actualAmount: String(Math.max(0, roundQty(Number(prev.actualAmount || 0) - Number(prev.bottleSize || 0)))) }))} className="px-3 py-2 rounded-lg border bg-white text-slate-600 text-sm font-bold hover:bg-slate-50">-1 {inventoryAdjustModal.bottleUnit || '병'}</button>
+                  <button type="button" onClick={() => setInventoryAdjustModal(prev => ({ ...prev, actualAmount: String(roundQty(Number(prev.actualAmount || 0) + Number(prev.bottleSize || 0))) }))} className="px-3 py-2 rounded-lg border bg-white text-slate-600 text-sm font-bold hover:bg-slate-50">+1 {inventoryAdjustModal.bottleUnit || '병'}</button>
                 </>
               )}
             </div>
 
             <div className={`rounded-xl border px-4 py-3 text-sm ${delta === 0 ? 'bg-slate-50 text-slate-600 border-slate-200' : delta > 0 ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
-              변경 차이: <span className="font-bold">{delta > 0 ? '+' : ''}{Number.isFinite(delta) ? delta : 0}{inventoryAdjustModal.unit || 'L'}</span>
-              {hasBottlePreset && Number(inventoryAdjustModal.bottleSize) > 0 && Number(inventoryAdjustModal.actualAmount) > 0 && (
-                <span className="ml-2 text-xs opacity-80">≈ {Math.round(Number(inventoryAdjustModal.actualAmount) / Number(inventoryAdjustModal.bottleSize))}{inventoryAdjustModal.bottleUnit || '병'}</span>
+              변경 차이: <span className="font-bold">{delta > 0 ? '+' : ''}{formatQty(delta)}{inventoryAdjustModal.unit || 'L'}</span>
+              {hasBottlePreset && actualAmount > 0 && (
+                <span className="ml-2 text-xs opacity-80">= {formatBottleText(actualAmount, inventoryAdjustModal.unit, inventoryAdjustModal.bottleSize, inventoryAdjustModal.bottleUnit || '병')}</span>
               )}
             </div>
 
@@ -2798,7 +3136,7 @@ export default function App() {
                   className="w-full border p-3 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   value={inventoryEditModal.chemType}
                   onChange={e => setInventoryEditModal(prev => ({ ...prev, chemType: e.target.value }))}>
-                  {['1석유류(비)', '1석유류(수)', '알코올류', '2석유류(비)', '2석유류(수)', '3석유류(비)', '3석유류(수)', '4석유류', '동식물유', '특수인화물', '산화성액체', '유독물질', '해당없음', '미지정'].map(type => <option key={type} value={type}>{type}</option>)}
+                  {CHEM_TYPE_OPTIONS.map(type => <option key={type} value={type}>{type}</option>)}
                 </select>
               </div>
               <div>
@@ -2814,12 +3152,12 @@ export default function App() {
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-600 mb-1.5">단위</label>
-                <input
-                  className="w-full border p-3 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                  value={inventoryEditModal.unit || 'L'}
-                  onChange={e => setInventoryEditModal(prev => ({ ...prev, unit: e.target.value }))}
-                  placeholder="예: L, kg"
-                />
+                <select
+                  className="w-full border p-3 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none bg-white"
+                  value={QTY_UNITS.includes(inventoryEditModal.unit) ? inventoryEditModal.unit : 'L'}
+                  onChange={e => setInventoryEditModal(prev => ({ ...prev, unit: e.target.value }))}>
+                  {QTY_UNITS.map(u => <option key={u} value={u}>{u}</option>)}
+                </select>
               </div>
             </div>
 
@@ -2856,6 +3194,103 @@ export default function App() {
     );
   };
 
+  const renderShelfMoveModal = () => {
+    if (!shelfMoveModal) return null;
+    const { item } = shelfMoveModal;
+    const unit = item.unit || 'L';
+    const sourceShelf = item.shelf || '미지정';
+    const sourceAmount = roundQty(item.amount);
+    const moveAmount = roundQty(shelfMoveModal.moveAmount);
+    const targetShelf = String(shelfMoveModal.targetShelf || '').trim();
+    const remaining = roundQty(sourceAmount - moveAmount);
+    const target = targetShelf ? findShelfMoveTarget(item, targetShelf) : null;
+    const suggestions = getSuggestedShelves(item.storage, item.labName).filter(shelf => shelf !== sourceShelf);
+    const bottleSize = Number(item.bottleSize) || 0;
+    const invalidAmount = !(moveAmount > 0) || moveAmount > sourceAmount;
+    const setMove = (patch) => setShelfMoveModal(prev => ({ ...prev, ...patch }));
+
+    return (
+      <div className="fixed inset-0 bg-black/55 flex items-end sm:items-center justify-center z-[120] p-2 sm:p-4">
+        <div className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-lg max-h-[calc(100dvh-0.5rem)] sm:max-h-[88vh] overflow-hidden flex flex-col">
+          <div className="flex items-start justify-between gap-4 px-5 pt-5 sm:px-6 sm:pt-6">
+            <div>
+              <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2"><MoveRight size={20} className="text-emerald-600"/> 선반 이동</h3>
+              <p className="text-sm text-slate-500 mt-1">전체 또는 일부만 다른 선반으로 옮깁니다. 이동 내역은 기록에 남습니다.</p>
+            </div>
+            <button onClick={() => setShelfMoveModal(null)} className="text-slate-400 hover:text-slate-600"><X size={20}/></button>
+          </div>
+
+          <div className="overflow-y-auto px-5 pb-5 sm:px-6 space-y-4 mt-4">
+            <div className="rounded-xl border bg-slate-50 p-4">
+              <div className="font-bold text-slate-800">{item.chemicalName}</div>
+              <div className="mt-1 text-xs text-slate-500">{item.storage} · {item.labName} · {getManufacturerName(item.manufacturer) || '제조사 미지정'}</div>
+              <div className="mt-2 text-sm">현재 <b className="text-blue-700">{sourceShelf}</b> 선반에 <b className="text-blue-700">{formatQty(sourceAmount)}{unit}</b>
+                {bottleSize > 0 && item.bottleUnit && <span className="text-slate-500"> ({formatBottleText(sourceAmount, unit, bottleSize, item.bottleUnit)})</span>}
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-600 block mb-1.5">옮길 선반</label>
+              <input list="shelf-move-list" value={shelfMoveModal.targetShelf}
+                onChange={e => setMove({ targetShelf: e.target.value })}
+                className="w-full border p-3 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                placeholder="예: B-2" autoFocus />
+              <datalist id="shelf-move-list">{suggestions.map(shelf => <option key={shelf} value={shelf} />)}</datalist>
+              {suggestions.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {suggestions.slice(0, 10).map(shelf => (
+                    <button key={shelf} type="button" onClick={() => setMove({ targetShelf: shelf })}
+                      className={`px-2.5 py-1 rounded-full border text-xs font-bold transition ${targetShelf === shelf ? 'bg-emerald-600 border-emerald-600 text-white' : 'bg-white border-slate-200 text-slate-600 hover:border-emerald-300'}`}>
+                      {shelf}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {target && (
+                <div className="mt-2 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800">
+                  {targetShelf} 선반에 같은 물질이 이미 {formatQty(target.amount)}{target.unit || 'L'} 있습니다. 옮기면 한 줄로 합쳐집니다.
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-600 block mb-1.5">옮길 수량</label>
+              <div className="flex gap-2">
+                <input type="number" min="0" step="0.1" inputMode="decimal" value={shelfMoveModal.moveAmount}
+                  onChange={e => setMove({ moveAmount: e.target.value })}
+                  className="flex-1 border p-3 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none" />
+                <span className="px-4 flex items-center rounded-xl bg-slate-100 text-slate-600 font-bold">{unit}</span>
+              </div>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                <button type="button" onClick={() => setMove({ moveAmount: String(sourceAmount) })} className="px-3 py-1.5 rounded-lg border bg-white text-slate-600 text-xs font-bold hover:bg-slate-50">전체</button>
+                {bottleSize > 0 && item.bottleUnit && [1, 2, 3].filter(n => n * bottleSize <= sourceAmount + 1e-9).map(n => (
+                  <button key={n} type="button" onClick={() => setMove({ moveAmount: String(roundQty(n * bottleSize)) })} className="px-3 py-1.5 rounded-lg border bg-white text-slate-600 text-xs font-bold hover:bg-slate-50">{n}{item.bottleUnit}</button>
+                ))}
+              </div>
+              <div className={`mt-2 text-xs ${invalidAmount ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>
+                {invalidAmount
+                  ? (moveAmount > sourceAmount ? '현재 재고보다 많이 옮길 수 없습니다.' : '옮길 수량을 입력해주세요.')
+                  : `이동 후: ${sourceShelf} ${formatQty(remaining)}${unit}${remaining <= 0 ? ' (행 삭제)' : ''} → ${targetShelf || '?'} ${formatQty(target ? roundQty(Number(target.amount) + moveAmount) : moveAmount)}${unit}`}
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-bold text-slate-600 block mb-1.5">사유 <span className="font-normal text-slate-400">(선택)</span></label>
+              <input value={shelfMoveModal.reason} onChange={e => setMove({ reason: e.target.value })}
+                className="w-full border p-3 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                placeholder="예: 선반 재배치, 점검 시 위치 정정" />
+            </div>
+          </div>
+
+          <div className="sticky bottom-0 mt-auto flex gap-3 border-t bg-white px-5 pt-3 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] sm:px-6">
+            <button onClick={() => setShelfMoveModal(null)} className="flex-1 py-3 rounded-xl bg-slate-100 text-slate-600 font-bold hover:bg-slate-200">취소</button>
+            <button onClick={handleShelfMove} disabled={isSubmitting || invalidAmount || !targetShelf} className="flex-1 py-3 rounded-xl bg-emerald-600 text-white font-bold hover:bg-emerald-700 shadow disabled:opacity-50 disabled:cursor-not-allowed">이동하기</button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderInvEditModal = () => {
     if (!invEditModal) return null;
     return (
@@ -2869,7 +3304,7 @@ export default function App() {
             <div className="bg-slate-50 rounded-lg p-3 text-sm text-slate-600">
             <div className="font-bold text-slate-800">{invEditModal.chemicalName}</div>
             <div className="text-xs text-slate-500">{invEditModal.storage} · {invEditModal.labName}</div>
-            <div className="text-xs text-slate-500 mt-1">현재 재고: <span className="font-bold text-blue-600">{invEditModal.amount}{invEditModal.unit || 'L'}</span></div>
+            <div className="text-xs text-slate-500 mt-1">현재 재고: <span className="font-bold text-blue-600">{formatQty(invEditModal.amount)}{invEditModal.unit || 'L'}</span></div>
           </div>
           <div className="space-y-3">
             <div>
@@ -2933,7 +3368,8 @@ export default function App() {
             </div>
             {invEditModal.bottleSize > 0 && (
               <div className="bg-blue-50 border border-blue-200 rounded-lg px-4 py-3 text-sm text-blue-700 font-medium">
-                현재 재고: {invEditModal.amount}{invEditModal.unit || 'L'} ÷ {invEditModal.bottleSize}{invEditModal.unit || 'L'} = <span className="text-lg font-bold">{Math.round(invEditModal.amount / invEditModal.bottleSize)}{invEditModal.bottleUnit}</span>
+                현재 재고 {formatQty(invEditModal.amount)}{invEditModal.unit || 'L'} = <span className="text-lg font-bold">{formatBottleText(invEditModal.amount, invEditModal.unit, invEditModal.bottleSize, invEditModal.bottleUnit || '병')}</span>
+                <div className="mt-1 text-xs text-blue-500">1{invEditModal.bottleUnit || '병'} = {formatQty(invEditModal.bottleSize)}{invEditModal.unit || 'L'} 기준으로 자동 계산됩니다.</div>
               </div>
             )}
           </div>
@@ -2973,121 +3409,10 @@ export default function App() {
               <div className="bg-white rounded-2xl shadow-2xl px-8 py-7 text-center max-w-sm w-full">
                   <div className="w-12 h-12 border-4 border-blue-200 border-t-blue-600 rounded-full animate-spin mx-auto mb-4"></div>
                   <h3 className="text-lg font-bold text-slate-800">잠시만 기다려주세요</h3>
-                  <p className="text-sm text-slate-500 mt-2">반출입 신청을 저장하고 있습니다. 중복 제출을 막기 위해 버튼은 잠시 비활성화됩니다.</p>
+                  <p className="text-sm text-slate-500 mt-2">저장하고 있습니다. 중복 저장을 막기 위해 버튼은 잠시 비활성화됩니다.</p>
               </div>
           </div>
       );
-  };
-
-  const renderBulkImportModal = () => {
-    if (!bulkImportModal) return null;
-    const SAMPLE_URL = "data:text/csv;charset=utf-8,\uFEFF유형(IN/OUT),저장소,실험실명,물질명,수량(L),단위,병수,병단위,제조사,\nIN,제1공학관,연구실A,Acetone,20,L,5,병,삼전순약공업,홍길동\nIN,제1공학관,연구실A,Methanol,18,L,1,캔,삼전순약공업,홍길동\nOUT,제1공학관,연구실A,Acetone,4,L,1,병,,홍길동\nIN,제1공학관,연구실B,에탄올,2.5,L,1,병,,김연구";
-    return (
-      <div className="fixed inset-0 bg-black/70 z-[200] flex items-center justify-center p-2 md:p-4">
-        <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[95vh] flex flex-col">
-          {/* 헤더 */}
-          <div className="flex items-center justify-between p-4 md:p-6 border-b bg-purple-50 rounded-t-2xl">
-            <div className="flex items-center gap-3">
-              <FileSpreadsheet className="text-purple-600" size={24}/>
-              <div>
-                <h3 className="text-lg font-bold text-slate-800">반출입 엑셀 일괄 등록</h3>
-                <p className="text-xs text-slate-500">CSV 또는 엑셀 파일(xlsx/xls)로 여러 건을 한번에 신청합니다.</p>
-              </div>
-            </div>
-            <button onClick={() => setBulkImportModal(false)} className="p-2 hover:bg-slate-100 rounded-full"><X size={20}/></button>
-          </div>
-
-          {/* 본문 */}
-          <div className="flex-1 overflow-y-auto p-4 md:p-6 space-y-4">
-            {/* 파일 업로드 영역 */}
-            <div className="flex flex-wrap gap-3 items-center">
-              <label className="flex items-center gap-2 px-5 py-3 bg-purple-600 text-white rounded-xl font-bold cursor-pointer hover:bg-purple-700 transition shadow">
-                <Upload size={18}/> 파일 선택 (CSV/xlsx)
-                <input type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={(e) => { if(e.target.files[0]) handleBulkImportFile(e.target.files[0]); e.target.value=''; }}/>
-              </label>
-              <a href={SAMPLE_URL} download="반출입_일괄등록_양식.csv"
-                className="flex items-center gap-2 px-4 py-3 bg-slate-100 text-slate-700 rounded-xl font-bold hover:bg-slate-200 transition text-sm">
-                <Download size={16}/> 양식 다운로드
-              </a>
-              <div className="text-xs text-slate-500 bg-slate-50 border rounded-lg p-2 flex-1 min-w-[200px]">
-                <strong>컬럼 순서:</strong> 유형(IN/OUT) | 저장소 | 실험실명 | 물질명 | 수량(L) | 단위 | 병수 | 병단위 | 제조사
-              </div>
-            </div>
-
-            {/* 오류 목록 */}
-            {bulkImportErrors.length > 0 && (
-              <div className="bg-red-50 border border-red-200 rounded-xl p-4">
-                <h4 className="font-bold text-red-700 mb-2 flex items-center gap-2"><AlertTriangle size={16}/> {bulkImportErrors.length}건 오류 (자동 제외됨)</h4>
-                <div className="space-y-1 max-h-32 overflow-y-auto">
-                  {bulkImportErrors.map((e) => (
-                    <div key={e.rowNum} className="text-xs text-red-600 bg-white rounded p-1.5 border border-red-100">
-                      <span className="font-bold">{e.rowNum}행:</span> {e.errors.join(', ')}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* 유효 데이터 미리보기 */}
-            {bulkImportRows.length > 0 ? (
-              <div>
-                <h4 className="font-bold text-slate-700 mb-2 flex items-center gap-2">
-                  <CheckCircle className="text-green-500" size={16}/> 
-                  등록 예정 <span className="text-green-600">{bulkImportRows.length}건</span>
-                </h4>
-                <div className="overflow-x-auto border rounded-xl">
-                  <table className="w-full text-xs">
-                    <thead className="bg-slate-100 sticky top-0">
-                      <tr>
-                        {['#','유형','저장소','실험실','물질명','수량','단위','병/캔','제조사'].map(h => (
-                          <th key={h} className="p-2 text-left font-bold text-slate-600 whitespace-nowrap">{h}</th>
-                        ))}
-                        <th className="p-2">제거</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {bulkImportRows.map((row, rowIndex) => (
-                        <tr key={row._rowNum} className={`border-t ${bulkImportRows.indexOf(row)%2===0?'bg-white':'bg-slate-50'}`}>
-                          <td className="p-2 text-slate-400">{row._rowNum}</td>
-                          <td className="p-2"><span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${row.type==='IN'?'bg-green-100 text-green-700':'bg-red-100 text-red-700'}`}>{row.type==='IN'?'반입':'반출'}</span></td>
-                          <td className="p-2 whitespace-nowrap">{row.storage}</td>
-                          <td className="p-2 whitespace-nowrap">{row.labName}</td>
-                          <td className="p-2 font-bold whitespace-nowrap">{row.chemicalName}</td>
-                          <td className="p-2 text-right">{row.amount}</td>
-                          <td className="p-2">{row.unit}</td>
-                          <td className="p-2 whitespace-nowrap text-xs text-blue-600">{row.bottleCount ? `${row.bottleCount}${row.bottleUnit}` : '-'}</td>
-                          <td className="p-2">{row.manufacturer || '-'}</td>
-                          <td className="p-2 text-center">
-                            <button onClick={() => setBulkImportRows(prev => prev.filter((_, idx) => idx !== rowIndex))} className="text-red-400 hover:text-red-600"><X size={14}/></button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            ) : (
-              <div className="text-center py-12 text-slate-400">
-                <FileSpreadsheet size={48} className="mx-auto mb-3 opacity-30"/>
-                <p>파일을 선택하면 미리보기가 표시됩니다.</p>
-              </div>
-            )}
-          </div>
-
-          {/* 하단 버튼 */}
-          <div className="p-4 md:p-6 border-t flex justify-end gap-3 bg-slate-50 rounded-b-2xl">
-            <button onClick={() => setBulkImportModal(false)} className="px-6 py-2.5 bg-slate-200 rounded-xl font-bold hover:bg-slate-300">취소</button>
-            <button 
-              onClick={handleBulkImportSubmit}
-              disabled={bulkImportRows.length === 0}
-              className="px-6 py-2.5 bg-purple-600 text-white rounded-xl font-bold hover:bg-purple-700 disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-2 shadow"
-            >
-              <PackagePlus size={16}/> {bulkImportRows.length}건 일괄 신청
-            </button>
-          </div>
-        </div>
-      </div>
-    );
   };
 
   // ── 공지사항 관리 화면 (관리자 전용) ──
@@ -3163,60 +3488,102 @@ export default function App() {
   );
 
   const renderLoginScreen = () => (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-slate-100 p-4">
-      {/* 공지사항 배너 (로그인 전 표시) */}
-      {notices.length > 0 && (
-        <div className="w-full max-w-sm mb-4 space-y-2">
-          {notices.slice(0, 3).map(n => (
-            <div key={n.id} className={`rounded-xl p-3 border flex gap-2 items-start shadow-sm text-sm ${n.important ? 'bg-red-50 border-red-300' : 'bg-white border-slate-200'}`}>
-              <Bell size={15} className={`mt-0.5 flex-shrink-0 ${n.important ? 'text-red-500' : 'text-yellow-500'}`}/>
-              <div>
-                {n.important && <span className="text-[10px] font-bold bg-red-500 text-white px-1.5 py-0.5 rounded-full mr-1">중요</span>}
-                <span className="font-bold text-slate-800">{n.title}</span>
-                <p className="text-slate-600 mt-0.5 text-xs whitespace-pre-wrap">{n.content}</p>
-                <span className="text-xs text-slate-400">{n.date}</span>
-              </div>
-            </div>
-          ))}
+    <div className="flex-1 min-h-screen overflow-y-auto bg-gradient-to-b from-slate-50 to-slate-200/60 flex flex-col items-center justify-center p-4">
+      <div className="w-full max-w-md py-8">
+        <div className="text-center mb-6">
+          <div className="mx-auto w-14 h-14 rounded-2xl bg-orange-100 flex items-center justify-center mb-3 shadow-sm">
+            <ShieldAlert className="w-8 h-8 text-orange-600" />
+          </div>
+          <h1 className="text-2xl font-bold text-slate-900">위험물 저장소 관리</h1>
+          <p className="text-sm text-slate-500 mt-1">반출입 신청 · 재고 관리</p>
         </div>
-      )}
-      <div className="bg-white p-8 rounded-xl shadow-lg w-full max-w-sm text-center">
-        <ShieldAlert className="w-16 h-16 text-orange-600 mx-auto mb-4" />
-        <h1 className="text-2xl font-bold text-slate-800 mb-2">위험물 저장소 관리</h1>
-        <p className="text-slate-500 mb-4">접속 권한을 선택해주세요</p>
-        
-        {!firebaseInitialized ? (
-            <div className="flex items-center justify-center gap-2 text-blue-600 py-4">
-                <Cloud className="animate-bounce" size={20}/>
-                <span className="text-sm font-bold">서버 연결 중...</span>
+
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-3">
+          {!firebaseInitialized ? (
+            <div className="flex items-center justify-center gap-2 text-blue-600 py-6">
+              <Cloud className="animate-bounce" size={20}/>
+              <span className="text-sm font-bold">서버 연결 중...</span>
             </div>
-        ) : (
-            <div className="space-y-3">
-            {isDemoMode && (
-                <div className="bg-orange-100 text-orange-800 text-xs p-2 rounded mb-2 font-bold flex items-center justify-center gap-1">
-                    <WifiOff size={14} /> 현재 오프라인 데모 모드입니다.
+          ) : (
+            <>
+              {isDemoMode && (
+                <div className="bg-orange-50 border border-orange-200 text-orange-800 text-xs p-3 rounded-xl font-medium flex items-start gap-2">
+                  <WifiOff size={16} className="flex-shrink-0 mt-0.5" />
+                  <span>서버에 연결하지 못해 <b>데모 모드</b>로 실행 중입니다. 지금 입력하는 내용은 저장되지 않습니다.</span>
                 </div>
-            )}
-            <button onClick={handleUserEntry} className="w-full py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium flex items-center justify-center gap-2">
-                <Users size={20} /> 실험실 사용자
-            </button>
-            <button onClick={() => setShowPasswordModal(true)} className="w-full py-3 bg-slate-700 text-white rounded-lg hover:bg-slate-800 font-medium flex items-center justify-center gap-2">
-                <Settings size={20} /> 관리자
-            </button>
+              )}
+              <button onClick={handleUserEntry} className="w-full text-left p-4 rounded-xl border-2 border-blue-100 bg-blue-50/60 hover:border-blue-300 hover:bg-blue-50 transition flex items-center gap-4 group">
+                <div className="w-11 h-11 rounded-xl bg-blue-600 text-white flex items-center justify-center flex-shrink-0"><Users size={22} /></div>
+                <div className="flex-1 min-w-0">
+                  <div className="font-bold text-slate-800">실험실 사용자</div>
+                  <div className="text-xs text-slate-500 mt-0.5">반출입 신청 · 신청 현황 · 보관 현황</div>
+                </div>
+                <ChevronRight size={18} className="text-slate-400 group-hover:text-blue-600" />
+              </button>
+              <button onClick={handleAdminButton} className="w-full text-left p-4 rounded-xl border-2 border-slate-100 bg-slate-50 hover:border-slate-300 transition flex items-center gap-4 group">
+                <div className="w-11 h-11 rounded-xl bg-slate-800 text-white flex items-center justify-center flex-shrink-0"><Settings size={22} /></div>
+                <div className="flex-1 min-w-0">
+                  <div className="font-bold text-slate-800">관리자</div>
+                  <div className="text-xs text-slate-500 mt-0.5">승인 · 재고 관리 · 기록 조회</div>
+                </div>
+                <ChevronRight size={18} className="text-slate-400 group-hover:text-slate-700" />
+              </button>
+            </>
+          )}
+        </div>
+
+        {notices.length > 0 && (
+          <div className="mt-5">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-500 mb-2 px-1"><Bell size={14} /> 공지사항</div>
+            <div className="space-y-2">
+              {notices.slice(0, 3).map(n => (
+                <div key={n.id} className={`rounded-xl p-3.5 border text-sm shadow-sm ${n.important ? 'bg-red-50 border-red-200' : 'bg-white border-slate-200'}`}>
+                  <div className="flex items-center gap-2">
+                    {n.important && <span className="text-[10px] font-bold bg-red-500 text-white px-1.5 py-0.5 rounded-full flex-shrink-0">중요</span>}
+                    <span className="font-bold text-slate-800">{n.title}</span>
+                  </div>
+                  <p className="text-slate-600 mt-1 text-xs leading-5 whitespace-pre-wrap">{n.content}</p>
+                  <span className="text-[11px] text-slate-400 mt-1 block">{n.date}</span>
+                </div>
+              ))}
             </div>
+          </div>
         )}
       </div>
-      
+
       {showPasswordModal && (
           <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-              <div className="bg-white p-6 rounded-lg shadow-xl w-full max-w-sm">
-                  <h3 className="text-lg font-bold mb-4 flex items-center gap-2"><Lock size={18} /> 관리자 암호 입력</h3>
-                  <input type="password" placeholder="비밀번호" className="w-full border p-3 rounded mb-4 focus:outline-none focus:ring-2 focus:ring-slate-500" autoFocus value={passwordInput} onChange={(e) => setPasswordInput(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && handleAdminLogin()} />
+              <form
+                className="bg-white p-6 rounded-2xl shadow-xl w-full max-w-sm"
+                onSubmit={(e) => { e.preventDefault(); handleAdminLogin(); }}
+              >
+                  <h3 className="text-lg font-bold mb-1 flex items-center gap-2"><Lock size={18} /> 관리자 로그인</h3>
+                  <p className="text-xs text-slate-500 mb-4">Firebase에 등록한 관리자 이메일과 비밀번호로 로그인합니다.</p>
+                  {isDemoMode ? (
+                    <div className="mb-4 rounded-xl bg-orange-50 border border-orange-200 px-3 py-2 text-xs text-orange-700">데모 모드에서는 로그인 없이 관리자 화면을 둘러볼 수 있습니다.</div>
+                  ) : (
+                    <div className="space-y-3 mb-4">
+                      <label className="block">
+                        <span className="text-xs font-bold text-slate-600">이메일</span>
+                        <div className="mt-1 flex items-center gap-2 border rounded-xl px-3 focus-within:ring-2 focus-within:ring-slate-500">
+                          <Mail size={16} className="text-slate-400" />
+                          <input type="email" autoComplete="username" placeholder="admin@example.com" className="w-full py-3 focus:outline-none bg-transparent" autoFocus={!adminEmailInput} value={adminEmailInput} onChange={(e) => setAdminEmailInput(e.target.value)} />
+                        </div>
+                      </label>
+                      <label className="block">
+                        <span className="text-xs font-bold text-slate-600">비밀번호</span>
+                        <div className="mt-1 flex items-center gap-2 border rounded-xl px-3 focus-within:ring-2 focus-within:ring-slate-500">
+                          <Lock size={16} className="text-slate-400" />
+                          <input type="password" autoComplete="current-password" placeholder="비밀번호" className="w-full py-3 focus:outline-none bg-transparent" autoFocus={!!adminEmailInput} value={passwordInput} onChange={(e) => setPasswordInput(e.target.value)} />
+                        </div>
+                      </label>
+                    </div>
+                  )}
                   <div className="flex gap-2">
-                      <button onClick={handleAdminLogin} className="flex-1 bg-slate-700 text-white py-3 rounded hover:bg-slate-800 font-bold">확인</button>
-                      <button onClick={() => { setShowPasswordModal(false); setPasswordInput(''); }} className="flex-1 bg-gray-200 text-gray-700 py-3 rounded hover:bg-gray-300 font-bold">취소</button>
+                      <button type="button" onClick={() => { setShowPasswordModal(false); setPasswordInput(''); }} className="flex-1 bg-slate-100 text-slate-700 py-3 rounded-xl hover:bg-slate-200 font-bold">취소</button>
+                      <button type="submit" disabled={isAdminLoggingIn} className="flex-1 bg-slate-800 text-white py-3 rounded-xl hover:bg-slate-900 font-bold disabled:opacity-60">{isAdminLoggingIn ? '확인 중...' : (isDemoMode ? '둘러보기' : '로그인')}</button>
                   </div>
-              </div>
+              </form>
           </div>
       )}
     </div>
@@ -3225,342 +3592,471 @@ export default function App() {
   const NavItem = ({ tab, icon: Icon, label, badge, badgeTone = 'orange' }) => {
       const badgeClassMap = {
           orange: 'bg-orange-500 text-white',
-          rose: 'bg-rose-100 text-rose-700 border border-rose-200',
-          emerald: 'bg-emerald-100 text-emerald-700 border border-emerald-200',
-          slate: 'bg-slate-100 text-slate-600 border border-slate-200',
+          rose: 'bg-rose-500 text-white',
+          emerald: 'bg-emerald-500 text-white',
+          slate: 'bg-slate-700 text-slate-300',
       };
       const badgeClass = badgeClassMap[badgeTone] || badgeClassMap.orange;
+      const isActive = activeTab === tab;
       return (
-      <button onClick={() => navigateTo(tab)} className={`w-full text-left px-4 py-3 rounded-lg flex items-center justify-between group transition ${activeTab === tab ? 'bg-blue-600/20 text-blue-400 border border-blue-500/30' : 'hover:bg-slate-800 text-slate-300'}`}>
-          <div className="flex items-center gap-3"><Icon size={18} className={activeTab === tab ? 'text-blue-400' : 'text-slate-400'}/> <span className="font-medium">{label}</span></div>
+      <button onClick={() => navigateTo(tab)} className={`w-full text-left px-3.5 py-2.5 rounded-xl flex items-center justify-between transition ${isActive ? 'bg-white text-slate-900 shadow-sm' : 'hover:bg-slate-800 text-slate-300'}`}>
+          <div className="flex items-center gap-3"><Icon size={18} className={isActive ? 'text-blue-600' : 'text-slate-400'}/> <span className="font-medium text-sm">{label}</span></div>
           {badge > 0 && <span className={`text-xs font-bold px-2 py-0.5 rounded-full ${badgeClass}`}>{badge}</span>}
       </button>
   );
   };
 
+  const PAGE_TITLES = {
+      dashboard: '대시보드',
+      notices: '공지사항 관리',
+      admin_inventory: '재고 현황',
+      approvals: '승인 대기 / 관리',
+      history: '반출입 기록 조회',
+      masterData: '기초 데이터 관리',
+      request: '반출/반입 신청',
+      my_requests: '신청 현황',
+      public_status: '위험물 보관 현황',
+  };
+
+  const syncStatus = !firebaseInitialized
+      ? { dot: 'bg-red-500', label: '연결 중' }
+      : isDemoMode
+        ? { dot: 'bg-orange-500', label: '데모 모드 (저장 안 됨)' }
+        : networkState === 'offline'
+          ? { dot: 'bg-red-500', label: '오프라인' }
+          : isRealtimePaused
+            ? { dot: 'bg-amber-400', label: '동기화 일시정지' }
+            : { dot: 'bg-emerald-500', label: `동기화 ${formatSyncTime(lastSyncAt)}` };
+
   const renderSidebar = () => (
     <>
       {isMobileMenuOpen && <div className="fixed inset-0 bg-black/50 z-30 md:hidden" onClick={() => setIsMobileMenuOpen(false)} />}
-      
+
       <div className={`fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-white h-screen flex flex-col transform transition-transform duration-300 ease-in-out md:translate-x-0 md:static ${isMobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}>
-        <div className="p-6 border-b border-slate-800 flex justify-between items-center">
-          <div>
-            <h2 className="text-xl font-bold flex items-center gap-2">
-              {currentUser === 'admin' ? <Settings className="text-blue-400"/> : <ShieldAlert className="text-orange-400"/>} 
-              {currentUser === 'admin' ? 'Admin Mode' : 'User Mode'}
-            </h2>
-            <div className="flex items-center gap-1.5 mt-2 ml-1">
-                <div className={`w-2 h-2 rounded-full ${firebaseInitialized ? (isDemoMode ? 'bg-orange-500' : networkState === 'offline' ? 'bg-red-500' : isRealtimePaused ? 'bg-amber-400' : 'bg-green-500') : 'bg-red-500'}`}></div>
-                <span className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">
-                    {firebaseInitialized ? (isDemoMode ? 'Offline Demo' : networkState === 'offline' ? 'Network Offline' : isRealtimePaused ? 'Sync Paused' : 'Realtime Sync') : 'Connecting...'}
-                </span>
+        <div className="px-5 py-5 border-b border-slate-800 flex justify-between items-start">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-orange-500/20 flex items-center justify-center"><ShieldAlert size={18} className="text-orange-400"/></div>
+              <div className="font-bold">위험물 관리</div>
             </div>
-            {!isDemoMode && currentUser && (
-              <div className="mt-1 ml-1 text-[10px] text-slate-500">
-                {networkState === 'offline'
-                  ? '네트워크 오프라인 상태입니다.'
-                  : isRealtimePaused
-                    ? '탭이 비활성화되어 실시간 연결을 잠시 끊었습니다.'
-                    : `마지막 동기화 ${formatSyncTime(lastSyncAt)}`}
-              </div>
+            <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-slate-800 px-2.5 py-1 text-xs text-slate-300">
+              {currentUser === 'admin' ? <Settings size={12}/> : <Users size={12}/>}
+              {currentUser === 'admin' ? '관리자' : '실험실 사용자'}
+            </div>
+            {currentUser === 'admin' && auth?.currentUser?.email && (
+              <div className="mt-1.5 text-[11px] text-slate-500 truncate">{auth.currentUser.email}</div>
             )}
           </div>
-          <button className="md:hidden text-slate-400 hover:text-white" onClick={() => setIsMobileMenuOpen(false)}><X size={24}/></button>
+          <button className="md:hidden text-slate-400 hover:text-white" onClick={() => setIsMobileMenuOpen(false)}><X size={22}/></button>
         </div>
 
-        <nav className="flex-1 p-4 space-y-2 overflow-y-auto">
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
           {currentUser === 'admin' ? (
             <>
               <NavItem tab="dashboard" icon={LayoutDashboard} label="대시보드" />
-              <NavItem tab="notices" icon={Megaphone} label="공지사항 관리" badge={notices.filter(n=>n.important).length} />
+              <NavItem tab="approvals" icon={CheckCircle} label="승인 대기 / 관리" badge={requestStatusSummary.pendingCount} badgeTone={requestStatusSummary.pendingCount === 0 ? 'slate' : pendingRequestCompletenessSummary.hasIncomplete ? 'rose' : 'emerald'} />
               <NavItem tab="admin_inventory" icon={ClipboardList} label="재고 현황" />
-              <NavItem tab="approvals" icon={CheckCircle} label="승인 대기/관리" badge={requestStatusSummary.pendingCount} badgeTone={requestStatusSummary.pendingCount === 0 ? 'slate' : pendingRequestCompletenessSummary.hasIncomplete ? 'rose' : 'emerald'} />
               <NavItem tab="history" icon={ArrowRightLeft} label="반출입 기록 조회" />
+              <div className="pt-3 mt-3 border-t border-slate-800" />
+              <NavItem tab="notices" icon={Megaphone} label="공지사항 관리" badge={notices.filter(n=>n.important).length} />
               <NavItem tab="masterData" icon={Database} label="기초 데이터 관리" />
             </>
           ) : (
             <>
               <NavItem tab="request" icon={PackagePlus} label="반출/반입 신청" />
               <NavItem tab="my_requests" icon={History} label="신청 현황" />
-              <NavItem tab="public_status" icon={LayoutDashboard} label="위험물 보관 현황" />
+              <NavItem tab="public_status" icon={FlaskConical} label="위험물 보관 현황" />
             </>
           )}
         </nav>
 
-        <div className="p-4 border-t border-slate-800">
-          <button onClick={handleLogout} className="w-full flex items-center gap-2 text-slate-400 hover:text-white px-4 py-2 rounded-lg hover:bg-slate-800 transition">
-            <LogOut size={18} /> 로그아웃
+        <div className="p-3 border-t border-slate-800 space-y-2">
+          <div className="flex items-center gap-2 px-3 text-[11px] text-slate-500">
+            <span className={`w-2 h-2 rounded-full ${syncStatus.dot}`}></span>{syncStatus.label}
+          </div>
+          <button onClick={handleLogout} className="w-full flex items-center gap-2 text-slate-400 hover:text-white px-3 py-2 rounded-xl hover:bg-slate-800 transition text-sm">
+            <LogOut size={16} /> 로그아웃
           </button>
         </div>
       </div>
     </>
   );
 
+  // 방금 신청한 내역 → 캘린더 알림 추가 안내 카드 (신청서·신청 현황 화면 상단)
+  const renderCalendarBanner = () => {
+    if (recentSubmissions.length === 0) return null;
+    const events = groupCalendarEvents(recentSubmissions);
+    const closedDays = recentSubmissions.filter(item => !getStorageHours(item.storage, item.actionDate));
+    return (
+      <div className="rounded-2xl border border-indigo-200 bg-indigo-50 p-4 md:p-5">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="font-bold text-indigo-900 flex items-center gap-2"><Bell size={18} className="text-indigo-600" /> 방문 일정을 캘린더에 추가하세요</div>
+            <p className="text-xs text-indigo-700 mt-1">추가해 두면 저장소 운영 시작 {CALENDAR_ALARM_MINUTES}분 전에 휴대폰·PC 캘린더가 알림을 보내줍니다.</p>
+          </div>
+          <button type="button" onClick={() => setRecentSubmissions([])} className="text-indigo-400 hover:text-indigo-700" aria-label="닫기"><X size={18} /></button>
+        </div>
+        <div className="mt-3 space-y-2">
+          {events.map(ev => (
+            <div key={`${ev.date}_${ev.storage}`} className="rounded-xl bg-white border border-indigo-100 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex-1 min-w-0">
+                <div className="font-bold text-slate-800">{formatDateWithWeekday(ev.date)} {ev.hours.start}~{ev.hours.end}</div>
+                <div className="text-xs text-slate-500 mt-0.5">{ev.storage} {ev.hours.room} · {ev.lines.join(', ')}</div>
+              </div>
+              <div className="flex gap-2 flex-shrink-0">
+                <button type="button" onClick={() => downloadIcsFile([ev])} className="flex-1 sm:flex-none px-3 py-2 rounded-lg bg-indigo-600 text-white text-sm font-bold hover:bg-indigo-700">📅 캘린더에 추가</button>
+                <a href={buildGoogleCalendarUrl(ev)} target="_blank" rel="noopener noreferrer" className="flex-1 sm:flex-none px-3 py-2 rounded-lg border border-indigo-200 bg-white text-indigo-700 text-sm font-bold hover:bg-indigo-50 text-center">Google 캘린더</a>
+              </div>
+            </div>
+          ))}
+          {closedDays.length > 0 && (
+            <div className="text-xs font-bold text-rose-600">운영하지 않는 날(주말 등)로 신청된 {closedDays.length}건은 캘린더에 추가할 수 없습니다. 예정일을 확인해주세요.</div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const renderRequestFormScreen = () => {
-    const storages = ['제1공학관', '제1과학기술관', '동물실험동'].sort();
+    const storages = [...STORAGE_NAMES].sort();
     const filteredLabs = labs.filter(l => l.storage === requestForm.storage).sort((a,b) => a.name.localeCompare(b.name, 'ko'));
-    const filteredChemicals = requestForm.chemicalName
-      ? chemicals.filter(chem => matchesChemicalKeyword(chem.name, requestForm.chemicalName)).sort((a,b) => a.name.localeCompare(b.name))
-      : [...chemicals].sort((a,b) => a.name.localeCompare(b.name));
+    const isPreset = requestForm.bottleSize > 0;
+    const isIn = requestForm.type === 'IN';
+    const isOut = requestForm.type === 'OUT';
+    // 선택한 실험실의 보관 현황
+    const labStock = getLabStock(requestForm.storage, requestForm.labName);
+    const labStockKeys = new Set(labStock.map(group => group.key));
+    const restrictToStock = isOut && !!requestForm.labName;
+    const selectedChemKey = requestForm.chemicalName ? resolveChemicalKey(requestForm.chemicalName) : '';
+    const selectedStock = selectedChemKey ? labStock.find(group => group.key === selectedChemKey) : null;
+    const outCheck = checkOutRequestStock(requestForm);
+    const stockTextOf = (group) => formatUnitTotals(group.totals);
+    const bottleHintOf = (group) => {
+      const withBottle = group.items.filter(item => Number(item.bottleSize) > 0 && item.bottleUnit);
+      if (withBottle.length !== group.items.length || withBottle.length === 0) return '';
+      const sizes = new Set(withBottle.map(item => `${item.bottleSize}${item.unit}${item.bottleUnit}`));
+      if (sizes.size !== 1) return '';
+      const first = withBottle[0];
+      return formatBottleText(withBottle.reduce((sum, item) => sum + Number(item.amount), 0), first.unit, first.bottleSize, first.bottleUnit);
+    };
+    const selectStockChemical = (group) => {
+      const chem = findChemicalByAnyName(group.name);
+      setRequestForm({ ...requestForm, chemicalName: getPreferredChemicalLabel(chem?.name || group.name), chemType: chem?.type || requestForm.chemType, cas: chem?.cas || requestForm.cas, manufacturer: group.manufacturers.length === 1 ? group.manufacturers[0] : requestForm.manufacturer });
+    };
+    const filteredChemicals = (requestForm.chemicalName
+      ? chemicals.filter(chem => matchesChemicalKeyword(chem.name, requestForm.chemicalName))
+      : [...chemicals])
+      .filter(chem => !restrictToStock || labStockKeys.has(resolveChemicalKey(chem.name)))
+      .sort((a,b) => a.name.localeCompare(b.name));
+    const formUnit = isPreset ? 'L' : (requestForm.unit || 'L');
+    const summaryAmount = roundQty(requestForm.amount);
+    const summaryBottle = isPreset && Number(requestForm.bottleCount) > 0
+      ? `${requestForm.bottleSize}L × ${requestForm.bottleCount}${requestForm.bottleUnit}`
+      : (Number(requestForm.directSize) > 0 && Number(requestForm.directCount) > 0
+          ? `${formatQty(requestForm.directSize)}${formUnit} × ${requestForm.directCount}${requestForm.directUnit}`
+          : '');
+    const missing = [
+      !requestForm.storage && '저장소',
+      !requestForm.labName && '실험실',
+      !requestForm.chemicalName && '물질명',
+      !(summaryAmount > 0) && '수량',
+      !requestForm.manufacturer && '제조사',
+    ].filter(Boolean);
+    const submitBlocked = !!outCheck;
+    const selectedDayHours = getStorageHours(requestForm.storage, requestForm.actionDate);
+    const sectionClass = 'rounded-2xl border border-slate-200 bg-white p-4 md:p-5 shadow-sm';
+    const SectionTitle = ({ no, title, hint }) => (
+      <div className="flex items-baseline gap-2 mb-3">
+        <span className="w-6 h-6 rounded-full bg-slate-800 text-white text-xs font-bold flex items-center justify-center flex-shrink-0">{no}</span>
+        <h3 className="font-bold text-slate-800">{title}</h3>
+        {hint && <span className="text-xs text-slate-400">{hint}</span>}
+      </div>
+    );
+    const inputClass = 'w-full border border-slate-300 p-3 rounded-xl bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400';
 
     return (
-      <div className="max-w-3xl mx-auto bg-white p-4 md:p-8 rounded-xl shadow-sm border border-slate-200">
-        <div className="mb-6 border-b pb-4">
-          <h2 className="text-2xl font-bold text-slate-800">위험물 반출/반입 신청서</h2>
-          <p className="text-sm text-slate-500 mt-2">반출입 신청은 이제 개별 입력만 지원합니다. 반출입 예정일과 주요 물질 퀵버튼을 활용하면 더 빠르게 등록할 수 있습니다.</p>
+      <div className="max-w-3xl mx-auto space-y-4 pb-6">
+        <div className="hidden md:block">
+          <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><PackagePlus className="text-blue-600" /> 위험물 반출/반입 신청</h2>
+          <p className="text-sm text-slate-500 mt-1">순서대로 입력한 뒤 아래 '신청 내용 확인'에서 한 번 더 확인하고 신청하세요.</p>
         </div>
-        <div className="mb-5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+        {renderCalendarBanner()}
+        <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-700"><Globe2 size={16} className="text-blue-600" /> Foreign student help</div>
-              <p className="mt-1 text-xs text-slate-500">영문/중문 안내만 전환되며 실제 입력 항목은 동일합니다.</p>
-            </div>
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-700"><Globe2 size={16} className="text-blue-600" /> Foreign student help</div>
             <div className="inline-flex rounded-lg bg-white p-1 border shadow-sm">
               {Object.entries(EXPLANATION_COPY).map(([key, info]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setUiLang(key)}
-                  className={`px-3 py-1.5 rounded-md text-sm font-bold transition ${uiLang === key ? 'bg-blue-600 text-white shadow' : 'text-slate-500 hover:bg-slate-100'}`}
-                >
+                <button key={key} type="button" onClick={() => setUiLang(key)}
+                  className={`px-3 py-1 rounded-md text-xs font-bold transition ${uiLang === key ? 'bg-blue-600 text-white shadow' : 'text-slate-500 hover:bg-slate-100'}`}>
                   {info.label}
                 </button>
               ))}
             </div>
           </div>
-          <div className="mt-3 rounded-lg border border-blue-100 bg-white px-4 py-3">
-            <div className="text-sm font-bold text-slate-800">{EXPLANATION_COPY[uiLang].title}</div>
-            <p className="mt-1 text-sm text-slate-600 leading-6">{EXPLANATION_COPY[uiLang].body}</p>
+          <p className="mt-2 text-xs text-slate-600 leading-5"><b>{EXPLANATION_COPY[uiLang].title}:</b> {EXPLANATION_COPY[uiLang].body}</p>
+        </div>
+
+        {/* 1. 기본 정보 */}
+        <section className={sectionClass}>
+          <SectionTitle no="1" title="기본 정보" />
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-bold text-slate-700">신청 유형</label>
+              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
+                {['IN', 'OUT'].map(t => (
+                  <button key={t} type="button" onClick={() => setRequestForm({...requestForm, type: t})}
+                    className={`py-2.5 rounded-lg text-sm font-bold transition ${requestForm.type === t ? (t === 'IN' ? 'bg-emerald-600 text-white shadow-sm' : 'bg-rose-600 text-white shadow-sm') : 'text-slate-500 hover:text-slate-700'}`}>
+                    {t === 'IN' ? '반입 (입고)' : '반출 (출고)'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-bold text-slate-700">반출입 예정일</label>
+              <div className="flex gap-2">
+                <input type="date" className={inputClass} value={requestForm.actionDate} onChange={(e) => setRequestForm({...requestForm, actionDate: e.target.value})} />
+                <button type="button" onClick={() => setRequestForm({...requestForm, actionDate: getTodayString()})} className="px-3 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold hover:bg-slate-200 whitespace-nowrap">오늘</button>
+                <button type="button" onClick={() => setRequestForm({...requestForm, actionDate: getDateDaysAgoString(-1)})} className="px-3 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold hover:bg-slate-200 whitespace-nowrap">내일</button>
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-bold text-slate-700">저장소 <span className="text-rose-500">*</span></label>
+              <select className={inputClass} value={requestForm.storage} onChange={(e) => setRequestForm({...requestForm, storage: e.target.value, labName: '', ext: ''})}>
+                <option value="">선택해주세요</option>
+                {storages.map(s => <option key={s} value={s}>{s}</option>)}
+              </select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-sm font-bold text-slate-700">실험실 <span className="text-rose-500">*</span></label>
+              <select className={inputClass} value={requestForm.labName} onChange={(e) => { const lab = labs.find(l => l.name === e.target.value); setRequestForm({...requestForm, labName: e.target.value, ext: lab ? lab.ext : ''}); if (e.target.value) saveMyLab(requestForm.storage, e.target.value); }} disabled={!requestForm.storage}>
+                <option value="">{requestForm.storage ? '실험실을 선택하세요' : '저장소를 먼저 선택하세요'}</option>
+                {filteredLabs.map(l => <option key={l.id} value={l.name}>{l.name}</option>)}
+              </select>
+              <span className="text-xs text-slate-500">
+                {requestForm.ext && <>내선번호 {requestForm.ext} · </>}
+                {myLab && myLab.labName === requestForm.labName && myLab.storage === requestForm.storage
+                  ? <span className="text-emerald-600 font-bold">✓ 이 기기에 기억된 실험실</span>
+                  : '선택하면 이 기기에 기억됩니다'}
+              </span>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6 mb-6">
-            <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">신청 유형</label>
-                <div className="flex gap-2 p-1 bg-slate-100 rounded-lg">
-                    {['IN', 'OUT'].map(t => (
-                        <button key={t} onClick={() => setRequestForm({...requestForm, type: t})} className={`flex-1 py-2 rounded-md text-sm font-bold transition ${requestForm.type === t ? (t === 'IN' ? 'bg-green-600 text-white shadow-sm' : 'bg-red-600 text-white shadow-sm') : 'bg-white text-slate-500 hover:text-slate-700'}`}>
-                            {t === 'IN' ? '반입 (입고)' : '반출 (출고)'}
-                        </button>
-                    ))}
-                </div>
+        {/* 실험실 보관 현황 */}
+        {requestForm.labName && (
+          <section className="rounded-2xl border border-blue-200 bg-blue-50/50 p-4 md:p-5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
+              <h3 className="font-bold text-slate-800 flex items-center gap-2"><FlaskConical size={18} className="text-blue-600" /> {requestForm.labName} 보관 현황</h3>
+              <span className="text-xs text-slate-500">{labStock.length > 0 ? `${labStock.length}종 보관 중 · 누르면 물질이 선택됩니다` : ''}</span>
             </div>
-            <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">반출입 예정일</label>
-                <input type="date" className="border p-3 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none" value={requestForm.actionDate} onChange={(e) => setRequestForm({...requestForm, actionDate: e.target.value})} />
-                <div className="flex gap-2 flex-wrap">
-                    <button type="button" onClick={() => setRequestForm({...requestForm, actionDate: getTodayString()})} className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-bold hover:bg-slate-200">오늘</button>
-                    <button type="button" onClick={() => { const d = new Date(); d.setDate(d.getDate() + 1); setRequestForm({...requestForm, actionDate: `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`}); }} className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 text-xs font-bold hover:bg-slate-200">내일</button>
-                </div>
-            </div>
-            <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">저장소 선택</label>
-                <select className="border p-3 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none" value={requestForm.storage} onChange={(e) => setRequestForm({...requestForm, storage: e.target.value, labName: '', ext: ''})}>
-                    <option value="">선택해주세요</option>
-                    {storages.map(s => <option key={s} value={s}>{s}</option>)}
-                </select>
-            </div>
-            <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">실험실 선택</label>
-                <select className="border p-3 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:bg-slate-100" value={requestForm.labName} onChange={(e) => { const lab = labs.find(l => l.name === e.target.value); setRequestForm({...requestForm, labName: e.target.value, ext: lab ? lab.ext : ''}); }} disabled={!requestForm.storage}>
-                    <option value="">{requestForm.storage ? '실험실을 선택하세요' : '저장소를 먼저 선택하세요'}</option>
-                    {filteredLabs.map(l => <option key={l.id} value={l.name}>{l.name}</option>)}
-                </select>
-            </div>
-            <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">내선번호</label>
-                <input type="text" className="border p-3 rounded-lg bg-slate-50 text-slate-500" value={requestForm.ext} readOnly placeholder="자동 입력됨" />
-            </div>
-        </div>
-
-        <div className="space-y-4 mb-8">
-             <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">자주 쓰는 물질 퀵버튼</label>
-                <div className="flex flex-wrap gap-2">
-                    {QUICK_CHEMICAL_BUTTONS.map(btn => {
-                        const matched = btn.names.some(name => String(requestForm.chemicalName || '').toLowerCase() === String(name).toLowerCase());
-                        return (
-                            <button
-                                key={btn.label}
-                                type="button"
-                                onClick={() => applyQuickChemical(btn.names)}
-                                className={`px-3 py-2 rounded-full text-xs md:text-sm font-bold border transition ${matched ? 'bg-blue-600 text-white border-blue-600 shadow' : 'bg-white text-slate-600 border-slate-200 hover:border-blue-300 hover:text-blue-700'}`}
-                            >
-                                {btn.label}
-                            </button>
-                        );
-                    })}
-                </div>
-                <p className="text-xs text-slate-400">버튼을 누르면 물질명과 등록된 성상/CAS 정보가 자동으로 채워집니다.</p>
-            </div>
-             <div className="flex flex-col gap-2 relative">
-                <label className="text-sm font-bold text-slate-700">물질명 검색</label>
-                <div className="flex gap-2">
-                    <div className="relative flex-1">
-                        <input 
-                            type="text" 
-                            className="w-full border p-3 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none" 
-                            placeholder="물질명 입력 또는 🔍 버튼으로 목록 검색 (한/영 자동 매칭)" 
-                            value={requestForm.chemicalName} 
-                            onChange={(e) => { setRequestForm({...requestForm, chemicalName: e.target.value}); setIsChemDropdownOpen(true); }}
-                            onFocus={() => setIsChemDropdownOpen(true)}
-                            onBlur={() => setTimeout(() => setIsChemDropdownOpen(false), 200)}
-                        />
-                        {isChemDropdownOpen && (
-                            <div className="absolute top-full left-0 right-0 bg-white border rounded-lg shadow-xl mt-1 max-h-64 overflow-y-auto z-10">
-                                {filteredChemicals.length > 0 ? filteredChemicals.map((chem) => (
-                                    <button 
-                                        key={chem.id || chem.name} 
-                                        className="w-full text-left p-3 hover:bg-blue-50 text-sm border-b last:border-b-0 flex justify-between items-center"
-                                        onMouseDown={(e) => { e.preventDefault(); setRequestForm({...requestForm, chemicalName: getPreferredChemicalLabel(chem.name), chemType: chem.type, cas: chem.cas}); setIsChemDropdownOpen(false); }}
-                                    >
-                                        <span className="font-bold text-slate-700">{getPreferredChemicalLabel(chem.name)}</span>
-                                        <span className="text-xs text-slate-400 bg-slate-100 px-2 py-0.5 rounded">{chem.type}</span>
-                                    </button>
-                                )) : (
-                                    <div className="p-3 text-slate-400 text-sm text-center">검색 결과가 없습니다. 직접 입력하세요.</div>
-                                )}
-                            </div>
-                        )}
-                    </div>
-                    <button className="bg-slate-800 text-white px-4 rounded-lg hover:bg-slate-900 flex items-center gap-1" onClick={() => setIsChemDropdownOpen(!isChemDropdownOpen)} title="물질 목록 열기"><Search size={16}/></button>
-                </div>
-            </div>
-            {/* 입고 형태 선택 (병/캔/직접입력) */}
-            <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">입고 형태</label>
-                <div className="flex gap-2 flex-wrap">
-                    {[
-                        { label: '🍶 4L 병', size: 4, unit: '병' },
-                        { label: '🥫 18L 캔', size: 18, unit: '캔' },
-                        { label: '✏️ 직접 입력', size: 0, unit: '' },
-                    ].map(opt => (
-                        <button
-                            key={opt.label}
-                            type="button"
-                            onClick={() => setRequestForm({...requestForm, bottleSize: opt.size, bottleUnit: opt.unit, bottleCount: '', amount: '', directSize: '', directCount: ''})}
-                            className={`flex-1 min-w-[100px] py-2.5 px-3 rounded-lg text-sm font-bold border-2 transition ${requestForm.bottleSize === opt.size && requestForm.bottleUnit === opt.unit ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'}`}
-                        >
-                            {opt.label}
-                        </button>
-                    ))}
-                </div>
-            </div>
-
-            {/* 병/캔 수 입력 */}
-            {requestForm.bottleSize > 0 ? (
-                <div className="flex flex-col gap-2">
-                    <label className="text-sm font-bold text-slate-700">
-                        {requestForm.bottleUnit} 수 <span className="text-slate-400 font-normal text-xs">(1{requestForm.bottleUnit} = {requestForm.bottleSize}L)</span>
-                    </label>
-                    <input
-                        type="number"
-                        min="1"
-                        className="border p-3 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                        placeholder={`${requestForm.bottleUnit} 수를 입력하세요`}
-                        value={requestForm.bottleCount}
-                        onChange={(e) => setRequestForm({...requestForm, bottleCount: e.target.value, amount: String(requestForm.bottleSize * Number(e.target.value) || '')})}
-                    />
-                    {requestForm.bottleCount > 0 && (
-                        <div className="flex items-center gap-2 bg-blue-50 border border-blue-200 rounded-lg px-4 py-2.5">
-                            <span className="text-blue-600 font-bold text-sm">
-                                {requestForm.bottleSize}L × {requestForm.bottleCount}{requestForm.bottleUnit} = <span className="text-lg">{requestForm.bottleSize * Number(requestForm.bottleCount)}L</span>
-                            </span>
-                        </div>
-                    )}
-                </div>
+            {labStock.length === 0 ? (
+              <div className="rounded-xl bg-white border border-slate-200 px-4 py-3 text-sm text-slate-500">
+                현재 {requestForm.storage}에 보관 중인 물질이 없습니다.{isOut && <span className="block mt-1 font-bold text-rose-600">반출할 물질이 없어 반출 신청을 할 수 없습니다.</span>}
+              </div>
             ) : (
-                /* ✏️ 직접 입력: 수량 × 갯수 형식 */
-                <div className="flex flex-col gap-3">
-                    <div className="grid grid-cols-[1fr_24px_1fr] items-end gap-2">
-                        {/* 좌: 1개당 용량 */}
-                        <div className="flex flex-col gap-1">
-                            <label className="text-xs font-bold text-slate-600">1개당 용량</label>
-                            <div className="flex gap-1">
-                                <input
-                                    type="number" min="0" step="0.1"
-                                    className="border p-2.5 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none w-full min-w-0"
-                                    placeholder="2.5"
-                                    value={requestForm.directSize}
-                                    onChange={e => {
-                                        const sz = e.target.value;
-                                        const cnt = Number(requestForm.directCount) || 0;
-                                        setRequestForm({...requestForm, directSize: sz,
-                                            amount: sz && cnt > 0 ? String(Number(sz) * cnt) : ''});
-                                    }}
-                                />
-                                <select className="border p-2.5 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 w-16 focus:outline-none flex-shrink-0"
-                                    value={requestForm.unit}
-                                    onChange={e => setRequestForm({...requestForm, unit: e.target.value})}>
-                                    {['L','mL','kg','g'].map(u => <option key={u}>{u}</option>)}
-                                </select>
-                            </div>
-                        </div>
-                        {/* 중: × */}
-                        <div className="text-lg font-bold text-slate-400 text-center pb-2">×</div>
-                        {/* 우: 갯수 */}
-                        <div className="flex flex-col gap-1">
-                            <label className="text-xs font-bold text-slate-600">갯수</label>
-                            <div className="flex gap-1">
-                                <input
-                                    type="number" min="1"
-                                    className="border p-2.5 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none w-full min-w-0"
-                                    placeholder="1"
-                                    value={requestForm.directCount}
-                                    onChange={e => {
-                                        const cnt = e.target.value;
-                                        const sz = Number(requestForm.directSize) || 0;
-                                        setRequestForm({...requestForm, directCount: cnt,
-                                            amount: cnt && sz > 0 ? String(sz * Number(cnt)) : ''});
-                                    }}
-                                />
-                                <select className="border p-2.5 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 w-16 focus:outline-none flex-shrink-0"
-                                    value={requestForm.directUnit}
-                                    onChange={e => setRequestForm({...requestForm, directUnit: e.target.value})}>
-                                    {['병','캔','개','팩','박스'].map(u => <option key={u}>{u}</option>)}
-                                </select>
-                            </div>
-                        </div>
-                    </div>
-                    {/* 계산 미리보기 */}
-                    {Number(requestForm.directSize) > 0 && Number(requestForm.directCount) > 0 && (
-                        <div className="bg-blue-50 border border-blue-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center gap-2">
-                            <span className="text-blue-700 font-bold text-sm">
-                                {requestForm.directSize}{requestForm.unit} × {requestForm.directCount}{requestForm.directUnit} = {Number(requestForm.directSize) * Number(requestForm.directCount)}{requestForm.unit}
-                            </span>
-                            <span className="text-xs text-blue-400">→ 연구자 화면: <b>{requestForm.directCount}{requestForm.directUnit}({Number(requestForm.directSize)*Number(requestForm.directCount)}{requestForm.unit})</b></span>
-                        </div>
-                    )}
-                    {/* 총량 수동 입력 */}
-                    <div className="flex flex-col gap-1">
-                        <label className="text-xs font-bold text-slate-600">총량 <span className="text-slate-400 font-normal">(위에서 자동계산 또는 직접 입력)</span></label>
-                        <input type="number"
-                            className="border p-2.5 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                            placeholder="총량"
-                            value={requestForm.amount}
-                            onChange={e => setRequestForm({...requestForm, amount: e.target.value})} />
-                    </div>
-                </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
+                {labStock.map(group => {
+                  const isSelected = group.key === selectedChemKey;
+                  const bottleHint = bottleHintOf(group);
+                  return (
+                    <button key={group.key} type="button" onClick={() => selectStockChemical(group)}
+                      className={`text-left rounded-xl border px-3 py-2.5 transition ${isSelected ? 'border-blue-500 bg-white ring-2 ring-blue-200' : 'border-slate-200 bg-white hover:border-blue-300'}`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-bold text-sm text-slate-800">{group.name}</span>
+                        <span className="text-sm font-bold text-blue-700 whitespace-nowrap">{stockTextOf(group)}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">
+                        선반 {group.shelves.join(', ')}{bottleHint ? ` · ${bottleHint}` : ''}{group.manufacturers.length > 0 ? ` · ${group.manufacturers.join(', ')}` : ''}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             )}
-             <div className="flex flex-col gap-2">
-                <label className="text-sm font-bold text-slate-700">제조사</label>
-                <select className="border p-3 rounded-lg bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none" value={requestForm.manufacturer} onChange={(e) => setRequestForm({...requestForm, manufacturer: e.target.value})}>
-                    <option value="">선택해주세요</option>
-                    {[...manufacturers].sort((a,b) => a.name.localeCompare(b.name, 'ko')).map((m) => (
-                        <option key={m.id || m.name} value={m.name}>{m.name}</option>
-                    ))}
-                </select>
-            </div>
-        </div>
+          </section>
+        )}
 
-        <div className="flex flex-col gap-3">
-          <button disabled={isSubmitting} onClick={() => submitRequest(false)} className={`w-full py-4 rounded-xl font-bold text-lg shadow-lg transition transform active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed ${requestForm.type === 'IN' ? 'bg-green-600 hover:bg-green-700 text-white' : 'bg-red-600 hover:bg-red-700 text-white'}`}>
-            {isSubmitting ? '잠시만 기다려주세요...' : (requestForm.type === 'IN' ? '📦 반입 신청 완료 (내역으로 이동)' : '📤 반출 신청 완료 (내역으로 이동)')}
-          </button>
-          <button disabled={isSubmitting} onClick={() => submitRequest(true)} className={`w-full py-3 rounded-xl font-bold text-base border-2 transition transform active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed ${requestForm.type === 'IN' ? 'border-green-600 text-green-700 hover:bg-green-50' : 'border-red-600 text-red-700 hover:bg-red-50'} bg-white`}>
-            {isSubmitting ? '저장 중...' : '➕ 이어서 다른 물질 신청 (저장소·실험실 유지)'}
-          </button>
-        </div>
+        {/* 2. 물질 */}
+        <section className={sectionClass}>
+          <SectionTitle no="2" title="물질 선택" hint="한글·영문 모두 검색됩니다" />
+          <div className="flex flex-wrap gap-2 mb-3">
+            {QUICK_CHEMICAL_BUTTONS.map(btn => {
+              const matched = [btn.label, ...btn.names].some(name => normalizeChemicalKey(requestForm.chemicalName) === normalizeChemicalKey(name));
+              const notInStock = restrictToStock && !btn.names.some(name => labStockKeys.has(resolveChemicalKey(name)));
+              return (
+                <button key={btn.label} type="button" onClick={() => applyQuickChemical(btn.names)} disabled={notInStock}
+                  title={notInStock ? '이 실험실에 보관 중이지 않은 물질입니다' : undefined}
+                  className={`px-3 py-1.5 rounded-full text-xs md:text-sm font-bold border transition disabled:opacity-35 disabled:cursor-not-allowed disabled:line-through ${matched ? 'bg-blue-600 text-white border-blue-600 shadow' : 'bg-white text-slate-600 border-slate-200 hover:border-blue-300 hover:text-blue-700'}`}>
+                  {btn.label}
+                </button>
+              );
+            })}
+          </div>
+          <div className="relative">
+            <div className="flex gap-2">
+              <div className="relative flex-1">
+                <input type="text" className={inputClass}
+                  placeholder="물질명 검색 (예: 아세톤, acetone)"
+                  value={requestForm.chemicalName}
+                  onChange={(e) => { setRequestForm({...requestForm, chemicalName: e.target.value}); setIsChemDropdownOpen(true); }}
+                  onFocus={() => setIsChemDropdownOpen(true)}
+                  onBlur={() => setTimeout(() => setIsChemDropdownOpen(false), 200)}
+                />
+                {isChemDropdownOpen && (
+                  <div className="absolute top-full left-0 right-0 bg-white border rounded-xl shadow-xl mt-1 max-h-64 overflow-y-auto z-10">
+                    {filteredChemicals.length > 0 ? filteredChemicals.map((chem) => (
+                      <button key={chem.id || chem.name}
+                        className="w-full text-left p-3 hover:bg-blue-50 text-sm border-b last:border-b-0 flex justify-between items-center"
+                        onMouseDown={(e) => { e.preventDefault(); setRequestForm({...requestForm, chemicalName: getPreferredChemicalLabel(chem.name), chemType: chem.type, cas: chem.cas}); setIsChemDropdownOpen(false); }}>
+                        <span className="font-bold text-slate-700">{getPreferredChemicalLabel(chem.name)}</span>
+                        <span className="text-xs text-slate-400 bg-slate-100 px-2 py-0.5 rounded">{chem.type}</span>
+                      </button>
+                    )) : (
+                      <div className="p-3 text-slate-400 text-sm text-center">{restrictToStock ? '이 실험실에 보관 중인 물질 중 검색 결과가 없습니다.' : '검색 결과가 없습니다. 직접 입력하세요.'}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+              <button type="button" className="bg-slate-800 text-white px-4 rounded-xl hover:bg-slate-900 flex items-center" onClick={() => setIsChemDropdownOpen(!isChemDropdownOpen)} title="물질 목록 열기"><Search size={16}/></button>
+            </div>
+          </div>
+          {requestForm.labName && requestForm.chemicalName && (
+            selectedStock ? (
+              <div className="mt-2 text-sm text-slate-600">이 실험실 보유량: <b className="text-blue-700">{stockTextOf(selectedStock)}</b> <span className="text-slate-400">(선반 {selectedStock.shelves.join(', ')})</span></div>
+            ) : (
+              <div className={`mt-2 text-sm font-bold ${isOut ? 'text-rose-600' : 'text-slate-500'}`}>
+                {isOut ? '이 실험실에는 이 물질이 없어 반출할 수 없습니다.' : '이 실험실에 아직 보관 중이지 않은 물질입니다. (새로 반입)'}
+              </div>
+            )
+          )}
+          {restrictToStock && <p className="mt-2 text-xs text-slate-400">반출은 이 실험실에 보관 중인 물질만 선택할 수 있습니다.</p>}
+        </section>
+
+        {/* 3. 수량 */}
+        <section className={sectionClass}>
+          <SectionTitle no="3" title="수량" />
+          <div className="grid grid-cols-3 gap-2 mb-4">
+            {[
+              { label: '🍶 4L 병', size: 4, unit: '병' },
+              { label: '🥫 18L 캔', size: 18, unit: '캔' },
+              { label: '✏️ 직접 입력', size: 0, unit: '' },
+            ].map(opt => (
+              <button key={opt.label} type="button"
+                onClick={() => setRequestForm({...requestForm, bottleSize: opt.size, bottleUnit: opt.unit, bottleCount: '', amount: '', directSize: '', directCount: '', unit: opt.size > 0 ? 'L' : requestForm.unit})}
+                className={`py-2.5 px-2 rounded-xl text-sm font-bold border-2 transition ${requestForm.bottleSize === opt.size && requestForm.bottleUnit === opt.unit ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300'}`}>
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {isPreset ? (
+            <div className="flex flex-col gap-2">
+              <label className="text-sm font-bold text-slate-700">
+                {requestForm.bottleUnit} 수 <span className="text-slate-400 font-normal text-xs">(1{requestForm.bottleUnit} = {requestForm.bottleSize}L)</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <button type="button" onClick={() => { const n = Math.max(1, (Number(requestForm.bottleCount) || 0) - 1); setRequestForm({...requestForm, bottleCount: String(n), amount: String(roundQty(requestForm.bottleSize * n))}); }} className="w-12 h-12 rounded-xl bg-slate-100 text-xl font-bold text-slate-600 hover:bg-slate-200">−</button>
+                <input type="number" min="1" inputMode="numeric" className={`${inputClass} text-center text-lg font-bold`}
+                  placeholder="0" value={requestForm.bottleCount}
+                  onChange={(e) => setRequestForm({...requestForm, bottleCount: e.target.value, amount: String(roundQty(requestForm.bottleSize * Number(e.target.value)) || '')})} />
+                <button type="button" onClick={() => { const n = (Number(requestForm.bottleCount) || 0) + 1; setRequestForm({...requestForm, bottleCount: String(n), amount: String(roundQty(requestForm.bottleSize * n))}); }} className="w-12 h-12 rounded-xl bg-slate-100 text-xl font-bold text-slate-600 hover:bg-slate-200">+</button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-[1fr_24px_1fr] items-end gap-2">
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-bold text-slate-600">1개당 용량</label>
+                  <div className="flex gap-1">
+                    <input type="number" min="0" step="0.1" inputMode="decimal" className={`${inputClass} min-w-0`} placeholder="2.5"
+                      value={requestForm.directSize}
+                      onChange={e => {
+                        const sz = e.target.value;
+                        const cnt = Number(requestForm.directCount) || 0;
+                        setRequestForm({...requestForm, directSize: sz, amount: sz && cnt > 0 ? String(roundQty(Number(sz) * cnt)) : requestForm.amount});
+                      }} />
+                    <select className="border border-slate-300 p-2 rounded-xl bg-white focus:ring-2 focus:ring-blue-500 w-20 focus:outline-none flex-shrink-0"
+                      value={requestForm.unit} onChange={e => setRequestForm({...requestForm, unit: e.target.value})}>
+                      {QTY_UNITS.map(u => <option key={u}>{u}</option>)}
+                    </select>
+                  </div>
+                </div>
+                <div className="text-lg font-bold text-slate-400 text-center pb-3">×</div>
+                <div className="flex flex-col gap-1">
+                  <label className="text-xs font-bold text-slate-600">개수</label>
+                  <div className="flex gap-1">
+                    <input type="number" min="1" inputMode="numeric" className={`${inputClass} min-w-0`} placeholder="1"
+                      value={requestForm.directCount}
+                      onChange={e => {
+                        const cnt = e.target.value;
+                        const sz = Number(requestForm.directSize) || 0;
+                        setRequestForm({...requestForm, directCount: cnt, amount: cnt && sz > 0 ? String(roundQty(sz * Number(cnt))) : requestForm.amount});
+                      }} />
+                    <select className="border border-slate-300 p-2 rounded-xl bg-white focus:ring-2 focus:ring-blue-500 w-20 focus:outline-none flex-shrink-0"
+                      value={requestForm.directUnit} onChange={e => setRequestForm({...requestForm, directUnit: e.target.value})}>
+                      {['병','캔','개','팩','박스'].map(u => <option key={u}>{u}</option>)}
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="text-xs font-bold text-slate-600">총량 <span className="text-slate-400 font-normal">(위에서 자동 계산되며, 직접 입력해도 됩니다)</span></label>
+                <div className="flex gap-2 items-center">
+                  <input type="number" min="0" step="0.1" inputMode="decimal" className={inputClass} placeholder="총량"
+                    value={requestForm.amount} onChange={e => setRequestForm({...requestForm, amount: e.target.value})} />
+                  <span className="px-3 py-3 rounded-xl bg-slate-100 text-slate-600 font-bold text-sm">{formUnit}</span>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* 4. 제조사 */}
+        <section className={sectionClass}>
+          <SectionTitle no="4" title="제조사" />
+          <select className={inputClass} value={requestForm.manufacturer} onChange={(e) => setRequestForm({...requestForm, manufacturer: e.target.value})}>
+            <option value="">선택해주세요</option>
+            {[...manufacturers].sort((a,b) => a.name.localeCompare(b.name, 'ko')).map((m) => (
+              <option key={m.id || m.name} value={m.name}>{m.name}</option>
+            ))}
+          </select>
+        </section>
+
+        {/* 신청 내용 확인 */}
+        <section className={`rounded-2xl border-2 p-4 md:p-5 ${isIn ? 'border-emerald-200 bg-emerald-50/50' : 'border-rose-200 bg-rose-50/50'}`}>
+          <div className="text-xs font-bold text-slate-500 mb-2">신청 내용 확인</div>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <TypeBadge type={requestForm.type} />
+            <span className="font-bold text-slate-800">{requestForm.chemicalName || '물질 미선택'}</span>
+            <span className="text-slate-400">·</span>
+            <span className="font-bold text-blue-700">{summaryAmount > 0 ? `${formatQty(summaryAmount)}${formUnit}` : '수량 미입력'}</span>
+            {summaryBottle && <span className="text-slate-500">({summaryBottle})</span>}
+          </div>
+          <div className="mt-1.5 text-xs text-slate-500">
+            {requestForm.actionDate || '-'} · {requestForm.storage || '저장소 미선택'} · {requestForm.labName || '실험실 미선택'} · {requestForm.manufacturer || '제조사 미선택'}
+          </div>
+          {requestForm.storage && requestForm.actionDate && (
+            selectedDayHours ? (
+              <div className="mt-1.5 text-xs font-bold text-indigo-700">🕐 {formatDateWithWeekday(requestForm.actionDate)} {requestForm.storage} {selectedDayHours.room} 운영시간 {selectedDayHours.start}~{selectedDayHours.end}</div>
+            ) : (
+              <div className="mt-1.5 text-xs font-bold text-rose-600">⚠ {formatDateWithWeekday(requestForm.actionDate)}은(는) 저장소를 운영하지 않는 날입니다. 예정일을 확인해주세요.</div>
+            )
+          )}
+          {missing.length > 0 && (
+            <div className="mt-2 text-xs font-bold text-rose-600">아직 입력하지 않은 항목: {missing.join(', ')}</div>
+          )}
+          {outCheck && (
+            <div className="mt-2 rounded-lg bg-rose-100 border border-rose-200 px-3 py-2 text-xs font-bold text-rose-700 whitespace-pre-line">{outCheck.message}</div>
+          )}
+          <div className="flex flex-col sm:flex-row gap-2 mt-4">
+            <button disabled={isSubmitting || submitBlocked} onClick={() => submitRequest(false)} className={`flex-1 py-3.5 rounded-xl font-bold text-base shadow transition active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed text-white ${isIn ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-rose-600 hover:bg-rose-700'}`}>
+              {isSubmitting ? '잠시만 기다려주세요...' : (isIn ? '반입 신청하기' : '반출 신청하기')}
+            </button>
+            <button disabled={isSubmitting || submitBlocked} onClick={() => submitRequest(true)} className={`sm:w-auto px-4 py-3.5 rounded-xl font-bold text-sm border-2 bg-white transition active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed ${isIn ? 'border-emerald-600 text-emerald-700 hover:bg-emerald-50' : 'border-rose-600 text-rose-700 hover:bg-rose-50'}`}>
+              {isSubmitting ? '저장 중...' : '＋ 신청 후 다른 물질 이어서'}
+            </button>
+          </div>
+        </section>
       </div>
     );
   };
@@ -3568,13 +4064,6 @@ export default function App() {
   const renderDashboardScreen = () => {
     const storages = ['제1과학기술관', '제1공학관', '동물실험동'];
     const currentStorageData = inventory.filter(i => i.storage === dashboardTab && Number(i.amount) > 0);
-    
-    const currentAmounts = {};
-    currentStorageData.forEach(item => {
-        const type = getResolvedChemicalType(item, chemicals) || '기타';
-        if (!currentAmounts[type]) currentAmounts[type] = 0;
-        currentAmounts[type] += Number(item.amount);
-    });
 
     const rows = [
         { class: 'Ι', type: '특수인화물', designated: 50 },
@@ -3590,6 +4079,20 @@ export default function App() {
         { class: '화관법', type: '유독물질', designated: 0 },
         { class: '', type: '해당없음', designated: 0 },
     ];
+    const rowTypes = new Set(rows.map(r => r.type));
+
+    // ✅ 보유량은 L 기준으로 환산해서 합산 (500mL → 0.5L). kg/g 단위 품목은 L와 더할 수 없으므로 따로 표시
+    const currentAmounts = {};
+    const excludedItems = [];
+    currentStorageData.forEach(item => {
+        const type = getResolvedChemicalType(item, chemicals) || '미지정';
+        const { base, factor } = getUnitInfo(item.unit);
+        if (base !== 'L' || !rowTypes.has(type)) {
+            excludedItems.push({ item, type, reason: base !== 'L' ? `${item.unit} 단위` : `성상 '${type}'` });
+            return;
+        }
+        currentAmounts[type] = roundQty((currentAmounts[type] || 0) + Number(item.amount) * factor);
+    });
 
     let totalLicensedMultiple = 0;
     let totalCurrentMultiple = 0;
@@ -3599,91 +4102,94 @@ export default function App() {
         const licensedMultiple = (row.designated > 0 && licensed > 0) ? (licensed / row.designated) : 0;
         const current = currentAmounts[row.type] || 0;
         const currentMultiple = (row.designated > 0 && current > 0) ? (current / row.designated) : 0;
+        const usageRate = licensed > 0 ? current / licensed : null;
 
         totalLicensedMultiple += licensedMultiple;
         totalCurrentMultiple += currentMultiple;
 
-        return { ...row, licensed, licensedMultiple, current, currentMultiple };
+        return { ...row, licensed, licensedMultiple, current, currentMultiple, usageRate };
     });
 
-    // ✅ 합계 보유량 (단위 혼합 가능하므로 수치 합산)
-    const totalCurrentAmount = tableData.reduce((sum, row) => sum + (row.current || 0), 0);
+    const totalCurrentAmount = roundQty(tableData.reduce((sum, row) => sum + (row.current || 0), 0));
+    const totalUsageRate = totalLicensedMultiple > 0 ? totalCurrentMultiple / totalLicensedMultiple : 0;
+    const usageTone = (rate) => rate === null ? 'text-slate-300' : rate > 1 ? 'text-red-600' : rate >= 0.8 ? 'text-amber-600' : 'text-emerald-600';
+    const overRows = tableData.filter(row => row.usageRate !== null && row.usageRate > 1);
+    const pendingIncomplete = pendingRequestCompletenessSummary.incompleteCount;
 
     return (
       <div className="space-y-6">
-        <h2 className="text-2xl font-bold text-slate-800">통합 대시보드</h2>
-        
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="bg-white p-6 rounded-xl shadow-sm border border-l-4 border-l-blue-500">
-            <h3 className="text-slate-500 text-sm font-medium mb-1">총 보관 물질</h3>
-            <p className="text-3xl font-bold text-slate-800">{inventory.length} <span className="text-sm font-normal text-slate-400">건</span></p>
+        <h2 className="hidden md:flex text-2xl font-bold text-slate-800 items-center gap-2"><LayoutDashboard className="text-blue-600" /> 대시보드</h2>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <button type="button" onClick={() => navigateTo('approvals')} className="text-left bg-white p-4 md:p-5 rounded-2xl shadow-sm border border-slate-200 hover:border-orange-300 transition">
+             <div className="text-slate-500 text-xs font-bold mb-1">승인 대기</div>
+             <p className="text-3xl font-bold text-orange-600">{requestStatusSummary.pendingCount}<span className="text-sm font-normal text-slate-400 ml-1">건</span></p>
+             <div className="text-[11px] mt-1 text-slate-400">{pendingIncomplete > 0 ? <span className="text-rose-600 font-bold">보완 필요 {pendingIncomplete}건</span> : '눌러서 승인 화면으로'}</div>
+          </button>
+          <button type="button" onClick={() => navigateTo('admin_inventory')} className="text-left bg-white p-4 md:p-5 rounded-2xl shadow-sm border border-slate-200 hover:border-blue-300 transition">
+            <div className="text-slate-500 text-xs font-bold mb-1">보관 품목</div>
+            <p className="text-3xl font-bold text-slate-800">{inventory.filter(i => Number(i.amount) > 0).length}<span className="text-sm font-normal text-slate-400 ml-1">건</span></p>
+            <div className="text-[11px] mt-1 text-slate-400">전체 저장소 재고 행 수</div>
+          </button>
+          <div className="bg-white p-4 md:p-5 rounded-2xl shadow-sm border border-slate-200">
+             <div className="text-slate-500 text-xs font-bold mb-1">등록 실험실</div>
+             <p className="text-3xl font-bold text-slate-800">{labs.length}<span className="text-sm font-normal text-slate-400 ml-1">곳</span></p>
           </div>
-          <div className="bg-white p-6 rounded-xl shadow-sm border border-l-4 border-l-orange-500">
-             <h3 className="text-slate-500 text-sm font-medium mb-1">승인 대기</h3>
-             <p className="text-3xl font-bold text-orange-600">{requestStatusSummary.pendingCount} <span className="text-sm font-normal text-slate-400">건</span></p>
-          </div>
-          <div className="bg-white p-6 rounded-xl shadow-sm border border-l-4 border-l-green-500">
-             <h3 className="text-slate-500 text-sm font-medium mb-1">등록 실험실</h3>
-             <p className="text-3xl font-bold text-slate-800">{labs.length} <span className="text-sm font-normal text-slate-400">곳</span></p>
+          <div className={`p-4 md:p-5 rounded-2xl shadow-sm border ${overRows.length > 0 ? 'bg-red-50 border-red-200' : 'bg-white border-slate-200'}`}>
+             <div className="text-slate-500 text-xs font-bold mb-1">{dashboardTab} 허가량 대비</div>
+             <p className={`text-3xl font-bold ${usageTone(totalUsageRate)}`}>{Math.round(totalUsageRate * 100)}<span className="text-sm font-normal text-slate-400 ml-1">%</span></p>
+             <div className="text-[11px] mt-1 text-slate-400">{overRows.length > 0 ? <span className="text-red-600 font-bold">허가량 초과 {overRows.length}개 품명</span> : '보유배수 ÷ 허가배수'}</div>
           </div>
         </div>
 
-        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-            <div className="flex border-b border-slate-200 bg-slate-50">
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+            <div className="flex border-b border-slate-200 bg-slate-50 overflow-x-auto">
                 {storages.map(storage => (
-                    <button
-                        key={storage}
-                        onClick={() => setDashboardTab(storage)}
-                        className={`flex-1 py-4 text-sm font-bold text-center transition ${
-                            dashboardTab === storage 
-                            ? 'bg-white text-blue-600 border-t-2 border-t-blue-600' 
-                            : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
-                        }`}
-                    >
+                    <button key={storage} onClick={() => setDashboardTab(storage)}
+                        className={`flex-1 min-w-[110px] py-3.5 text-sm font-bold text-center transition whitespace-nowrap ${dashboardTab === storage ? 'bg-white text-blue-600 border-b-2 border-b-blue-600' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
                         {storage}
                     </button>
                 ))}
             </div>
 
-            <div className="p-6">
-                <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-6">
-                    <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
-                        <Database className="text-blue-600" size={20}/> {dashboardTab} 실시간 현황표
+            <div className="p-4 md:p-6">
+                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-2 mb-4">
+                    <h3 className="text-base font-bold text-slate-800 flex items-center gap-2">
+                        <Database className="text-blue-600" size={18}/> {dashboardTab} 실시간 현황표
                     </h3>
-                    <div className="mt-2 md:mt-0 px-4 py-2 bg-slate-100 rounded-lg flex items-center gap-2">
-                        <span className="text-sm text-slate-600 font-bold">총 보유 배수:</span>
-                        <span className={`text-lg font-bold ${totalCurrentMultiple >= 1 ? 'text-red-600' : 'text-green-600'}`}>
-                            {totalCurrentMultiple.toFixed(3)} 배
-                        </span>
-                        {totalCurrentMultiple >= 1 && <AlertTriangle size={18} className="text-red-600" />}
+                    <div className="px-3 py-1.5 bg-slate-100 rounded-lg flex items-center gap-2 text-sm">
+                        <span className="text-slate-600 font-bold">총 보유배수</span>
+                        <span className={`font-bold ${usageTone(totalUsageRate)}`}>{totalCurrentMultiple.toFixed(3)}배</span>
+                        <span className="text-slate-400">/ 허가 {totalLicensedMultiple.toFixed(2)}배</span>
                     </div>
                 </div>
 
-                <div className="overflow-x-auto border rounded-lg">
+                <div className="overflow-x-auto border rounded-xl">
                     <table className="w-full text-sm text-left whitespace-nowrap">
-                        <thead className="bg-slate-100 text-slate-700 border-b font-bold">
+                        <thead className="bg-slate-50 text-slate-600 border-b text-xs">
                             <tr>
                                 <th className="p-3 border-r text-center w-16">구분</th>
                                 <th className="p-3 border-r text-center">품명</th>
-                                <th className="p-3 border-r text-right">지정수량</th>
-                                <th className="p-3 border-r text-right">허가량</th>
+                                <th className="p-3 border-r text-right">지정수량(L)</th>
+                                <th className="p-3 border-r text-right">허가량(L)</th>
                                 <th className="p-3 border-r text-right">허가배수</th>
-                                <th className="p-3 border-r text-right">보유량</th>
-                                <th className="p-3 text-right">보유배수</th>
+                                <th className="p-3 border-r text-right">보유량(L)</th>
+                                <th className="p-3 border-r text-right">보유배수</th>
+                                <th className="p-3 text-right">허가량 대비</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 text-slate-700">
                             {tableData.map((row) => (
-                                <tr key={row.type} className="hover:bg-slate-50">
+                                <tr key={row.type} className={row.usageRate !== null && row.usageRate > 1 ? 'bg-red-50' : 'hover:bg-slate-50'}>
                                     <td className="p-3 border-r text-center font-bold">{row.class}</td>
                                     <td className="p-3 border-r text-center">{row.type}</td>
                                     <td className="p-3 border-r text-right text-slate-500">{row.designated > 0 ? row.designated.toLocaleString() : ''}</td>
                                     <td className="p-3 border-r text-right">{row.licensed > 0 ? row.licensed.toLocaleString() : ''}</td>
                                     <td className="p-3 border-r text-right">{row.licensedMultiple > 0 ? row.licensedMultiple.toFixed(2) : ''}</td>
-                                    <td className="p-3 border-r text-right font-bold text-blue-600">{row.current > 0 ? row.current.toLocaleString() : '0'}</td>
-                                    <td className={`p-3 text-right font-bold ${row.currentMultiple > 0 ? 'text-slate-800' : 'text-slate-300'}`}>
+                                    <td className="p-3 border-r text-right font-bold text-blue-600">{formatQty(row.current)}</td>
+                                    <td className={`p-3 border-r text-right font-bold ${row.currentMultiple > 0 ? 'text-slate-800' : 'text-slate-300'}`}>
                                         {row.currentMultiple > 0 ? row.currentMultiple.toFixed(4) : '0'}
                                     </td>
+                                    <td className={`p-3 text-right font-bold ${usageTone(row.usageRate)}`}>{row.usageRate === null ? '-' : `${Math.round(row.usageRate * 100)}%`}</td>
                                 </tr>
                             ))}
                         </tbody>
@@ -3691,14 +4197,28 @@ export default function App() {
                             <tr>
                                 <td colSpan="4" className="p-3 border-r text-center">합계</td>
                                 <td className="p-3 border-r text-right">{totalLicensedMultiple.toFixed(2)}</td>
-                                <td className="p-3 border-r text-right font-bold text-blue-600">{totalCurrentAmount.toLocaleString()}</td>
-                                <td className={`p-3 text-right ${totalCurrentMultiple >= 1 ? 'text-red-600' : 'text-green-600'}`}>
-                                    {totalCurrentMultiple.toFixed(4)}
-                                </td>
+                                <td className="p-3 border-r text-right font-bold text-blue-600">{formatQty(totalCurrentAmount)}</td>
+                                <td className={`p-3 border-r text-right ${usageTone(totalUsageRate)}`}>{totalCurrentMultiple.toFixed(4)}</td>
+                                <td className={`p-3 text-right ${usageTone(totalUsageRate)}`}>{Math.round(totalUsageRate * 100)}%</td>
                             </tr>
                         </tfoot>
                     </table>
                 </div>
+
+                {excludedItems.length > 0 && (
+                  <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                    <div className="font-bold mb-1">표에 합산되지 않은 품목 {excludedItems.length}건</div>
+                    <div className="leading-5">
+                      kg·g 단위이거나 성상이 표의 품명에 없는 품목입니다. 성상이 '미지정'이면 재고 현황에서 정보를 수정해주세요.
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {excludedItems.slice(0, 12).map(({ item, reason }) => (
+                        <span key={item.id} className="px-2 py-0.5 rounded-full bg-white border border-amber-200">{item.chemicalName} {formatQty(item.amount)}{item.unit || 'L'} · {reason}</span>
+                      ))}
+                      {excludedItems.length > 12 && <span className="px-2 py-0.5">외 {excludedItems.length - 12}건</span>}
+                    </div>
+                  </div>
+                )}
             </div>
         </div>
       </div>
@@ -3727,7 +4247,8 @@ export default function App() {
       return getVal(a).localeCompare(getVal(b), 'ko', {numeric: true}) * dir;
     });
 
-    const filteredTotalAmount = filteredInv.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    const filteredTotals = sumByBaseUnit(filteredInv);
+    const filteredTotalText = formatUnitTotals(filteredTotals);
     const filteredLabCount = new Set(filteredInv.map(item => item.labName).filter(Boolean)).size;
     const filteredChemCount = new Set(filteredInv.map(item => item.chemicalName).filter(Boolean)).size;
 
@@ -3741,8 +4262,7 @@ export default function App() {
         const chem = chemicals.find(c => c.name === i.chemicalName);
         const cas = (chem ? chem.cas : i.cas) || '-';
         const ct = getResolvedChemicalType(i, chemicals);
-        const bottleInfo = (i.bottleSize > 0 && i.bottleUnit && Number(i.amount) > 0)
-          ? `${i.bottleCount && Number(i.bottleCount)>0 ? Number(i.bottleCount) : Math.round(Number(i.amount)/i.bottleSize)}${i.bottleUnit}(${i.amount}L)` : '-';
+        const bottleInfo = formatBottleText(i.amount, i.unit, i.bottleSize, i.bottleUnit) || '-';
         return [
           csvEscapeText(i.storage), csvEscapeText(i.labName), csvEscapeText(i.shelf||'미지정'), csvEscapeText(i.chemicalName), csvEscapeExcelText(cas), csvEscapeText(ct), csvEscapeNumber(i.amount), csvEscapeText(i.unit), csvEscapeText(bottleInfo), csvEscapeText(getManufacturerName(i.manufacturer)),
           csvEscapeText(formatAdminDateTime(i.lastAdjustedAt)), csvEscapeNumber(i.lastAdjustedDelta), csvEscapeText(i.lastAdjustedReason || '-'), csvEscapeText(formatAdminDateTime(i.lastEditedAt)), csvEscapeText(i.lastEditReason || '-')
@@ -3752,7 +4272,8 @@ export default function App() {
         ? `
 
 요약,검색건수,${filteredInv.length}
-요약,총량(L),${filteredTotalAmount.toFixed(2)}
+요약,총량(L),${formatQty(filteredTotals.L || 0).replace(/,/g, '')}
+요약,총량(kg),${formatQty(filteredTotals.kg || 0).replace(/,/g, '')}
 요약,실험실수,${filteredLabCount}
 요약,물질수,${filteredChemCount}`
         : '';
@@ -3772,10 +4293,20 @@ export default function App() {
           </button>
         </div>
 
+        {inventoryRoundingTargets.length > 0 && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3">
+            <div className="text-sm text-amber-800">
+              <b>수량에 소수점 오차가 있는 재고 {inventoryRoundingTargets.length}건</b>이 있습니다. (예: 0.30000000000000004)
+              <div className="text-xs text-amber-700 mt-0.5">한 번 정리하면 이후에는 저장할 때 자동으로 정리됩니다.</div>
+            </div>
+            <button onClick={handleCleanupInventoryRounding} className="self-start sm:self-auto px-4 py-2 rounded-lg bg-amber-600 text-white text-sm font-bold hover:bg-amber-700 whitespace-nowrap">지금 정리하기</button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
           <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
             <div className="text-xs font-bold text-blue-700">필터 결과 수량 합계</div>
-            <div className="mt-1 text-2xl font-bold text-blue-600">{filteredTotalAmount.toFixed(2)}L</div>
+            <div className="mt-1 text-2xl font-bold text-blue-600">{filteredTotalText}</div>
             <div className="mt-1 text-xs text-blue-500">현재 조건으로 합산된 전체 재고량</div>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -3847,7 +4378,7 @@ export default function App() {
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 mt-3 pt-3 border-t">
             <div className="space-y-1">
-              <p className="text-sm text-slate-500">검색 결과: <strong className="text-slate-800">{filteredInv.length}건</strong> · 총량 <strong className="text-blue-700">{filteredTotalAmount.toFixed(2)}L</strong></p>
+              <p className="text-sm text-slate-500">검색 결과: <strong className="text-slate-800">{filteredInv.length}건</strong> · 총량 <strong className="text-blue-700">{filteredTotalText}</strong></p>
               <label className="inline-flex items-center gap-2 text-xs text-slate-500">
                 <input type="checkbox" checked={invExportIncludeSummary} onChange={e => setInvExportIncludeSummary(e.target.checked)} className="rounded border-slate-300 text-blue-600 focus:ring-blue-500" />
                 CSV에 필터 합계/건수 요약 함께 내보내기
@@ -3881,12 +4412,12 @@ export default function App() {
                 <div className="grid grid-cols-2 gap-2 text-sm">
                   <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">선반</div><div className="font-bold text-blue-700">{item.shelf || '미지정'}</div></div>
                   <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">CAS</div><div className="font-mono text-xs text-slate-600">{cas}</div></div>
-                  <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">수량</div><div className="font-bold text-blue-700">{item.amount}{item.unit || 'L'}</div></div>
-                  <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">제조사</div><div className="text-slate-600 truncate">{item.manufacturer || '-'}</div></div>
+                  <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">수량</div><div className="font-bold text-blue-700">{formatQty(item.amount)}{item.unit || 'L'}</div>{item.bottleSize > 0 && item.bottleUnit && <div className="text-[11px] text-slate-500">{formatBottleText(item.amount, item.unit, item.bottleSize, item.bottleUnit)}</div>}</div>
+                  <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">제조사</div><div className="text-slate-600 truncate">{getManufacturerName(item.manufacturer) || '-'}</div></div>
                 </div>
                 {item.lastAdjustedAt && (
                   <div className="rounded-lg border border-emerald-100 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
-                    최근 보정: {formatAdminDateTime(item.lastAdjustedAt)} · {item.lastAdjustedDelta > 0 ? '+' : ''}{item.lastAdjustedDelta || 0}{item.unit || 'L'}
+                    최근 보정: {formatAdminDateTime(item.lastAdjustedAt)} · {item.lastAdjustedDelta > 0 ? '+' : ''}{formatQty(item.lastAdjustedDelta || 0)}{item.unit || 'L'}
                   </div>
                 )}
                 {item.lastEditedAt && (
@@ -3894,7 +4425,14 @@ export default function App() {
                     최근 정보 수정: {formatAdminDateTime(item.lastEditedAt)} · {item.lastEditReason || '-'}
                   </div>
                 )}
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    onClick={() => openShelfMoveModal(item)}
+                    className="text-sm px-3 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition font-bold flex items-center justify-center gap-1"
+                    title="다른 선반으로 이동"
+                  >
+                    <MoveRight size={14}/> 선반 이동
+                  </button>
                   <button
                     onClick={() => openInventoryEditModal(item)}
                     className="text-sm px-3 py-2 bg-violet-50 text-violet-700 border border-violet-200 rounded-lg hover:bg-violet-100 transition font-bold flex items-center justify-center gap-1"
@@ -3966,8 +4504,8 @@ export default function App() {
                         <span className="text-xs bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-medium">{ct}</span>
                       </td>
                       <td className="p-3 font-bold text-right text-blue-700 whitespace-nowrap">
-                        <div>{item.amount}{item.unit || 'L'}</div>
-                        {item.bottleSize > 0 && item.bottleUnit && <div className="text-xs text-slate-400 font-normal">{Math.round(item.amount/item.bottleSize)}{item.bottleUnit}</div>}
+                        <div>{formatQty(item.amount)}{item.unit || 'L'}</div>
+                        {item.bottleSize > 0 && item.bottleUnit && <div className="text-xs text-slate-400 font-normal">{formatBottleText(item.amount, item.unit, item.bottleSize, item.bottleUnit)}</div>}
                       </td>
                       <td className="p-3 text-slate-500 whitespace-nowrap">{item.unit}</td>
                       <td className="p-3 text-slate-600 whitespace-nowrap">{getManufacturerName(item.manufacturer) || '-'}</td>
@@ -3976,7 +4514,7 @@ export default function App() {
                           {item.lastAdjustedAt ? (
                             <div>
                               <div className="font-bold text-emerald-700">보정 {formatAdminDateTime(item.lastAdjustedAt)}</div>
-                              <div className="text-slate-400">{item.lastAdjustedDelta > 0 ? '+' : ''}{item.lastAdjustedDelta || 0}{item.unit || 'L'} · {item.lastAdjustedReason || '-'}</div>
+                              <div className="text-slate-400">{item.lastAdjustedDelta > 0 ? '+' : ''}{formatQty(item.lastAdjustedDelta || 0)}{item.unit || 'L'} · {item.lastAdjustedReason || '-'}</div>
                             </div>
                           ) : null}
                           {item.lastEditedAt ? (
@@ -3989,7 +4527,14 @@ export default function App() {
                         </div>
                       </td>
                       <td className="p-3 text-center whitespace-nowrap">
-                        <div className="flex items-center justify-center gap-2">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            onClick={() => openShelfMoveModal(item)}
+                            className="text-xs px-2 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition font-bold flex items-center gap-1"
+                            title="다른 선반으로 이동"
+                          >
+                            <MoveRight size={12}/> 이동
+                          </button>
                           <button
                             onClick={() => openInventoryEditModal(item)}
                             className="text-xs px-2 py-1 bg-violet-50 text-violet-700 border border-violet-200 rounded-lg hover:bg-violet-100 transition font-bold flex items-center gap-1"
@@ -4029,7 +4574,7 @@ export default function App() {
     const setFilterStorage = (val) => setHistoryFilter({...historyFilter, statusStorage: val});
 
     const filteredInventory = inventory.filter(i => Number(i.amount) > 0 && (filterStorage === 'All' || i.storage === filterStorage));
-    const totalAmount = filteredInventory.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    const totalAmountText = formatUnitTotals(sumByBaseUnit(filteredInventory));
     const totalChemicals = new Set(filteredInventory.map(item => item.chemicalName).filter(Boolean)).size;
     const totalLabs = new Set(filteredInventory.map(item => item.labName).filter(Boolean)).size;
     const labGrouped = [...new Set(filteredInventory.map(i => i.labName).filter(Boolean))].sort((a,b) => a.localeCompare(b,'ko'));
@@ -4050,7 +4595,7 @@ export default function App() {
          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
               <div className="text-xs font-bold text-blue-700">총 보관량</div>
-              <div className="mt-1 text-2xl font-bold text-blue-700">{totalAmount.toFixed(2)}L</div>
+              <div className="mt-1 text-2xl font-bold text-blue-700">{totalAmountText}</div>
               <div className="mt-1 text-xs text-blue-500">선택한 저장소 기준 합계</div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -4077,12 +4622,12 @@ export default function App() {
                 <ul className="divide-y divide-slate-100">
                   {labGrouped.map((lab) => {
                     const labItems = filteredInventory.filter(i => i.labName === lab);
-                    const labTotal = labItems.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+                    const labTotalText = formatUnitTotals(sumByBaseUnit(labItems));
                     return (
                       <li key={lab} className="p-4 hover:bg-slate-50 flex justify-between items-center cursor-pointer gap-3" onClick={() => setSelectedLabDetail({ labName: lab, sortKey: 'shelf', sortDir: 'asc', items: labItems })}>
                         <div className="min-w-0">
                           <div className="font-bold text-slate-700 truncate mr-2">{lab}</div>
-                          <div className="text-xs text-slate-400 mt-1">{labItems.length}건 · {labTotal.toFixed(2)}L</div>
+                          <div className="text-xs text-slate-400 mt-1">{labItems.length}건 · {labTotalText}</div>
                         </div>
                         <button className="text-xs bg-blue-100 text-blue-700 px-3 py-1 rounded-full font-bold flex-shrink-0">보유 목록</button>
                       </li>
@@ -4123,7 +4668,7 @@ export default function App() {
                            }).map((item)=>(
                              <tr key={item.id} className="hover:bg-slate-50">
                                <td className="p-2 font-bold text-blue-600 whitespace-nowrap">{item.shelf}</td>
-                               <td className="p-2"><div className="font-bold">{item.chemicalName}</div><div className="text-xs text-slate-500">{item.manufacturer}</div></td>
+                               <td className="p-2"><div className="font-bold">{item.chemicalName}</div><div className="text-xs text-slate-500">{getManufacturerName(item.manufacturer)}</div></td>
                                <td className="p-2 text-right font-medium whitespace-nowrap">{formatBottleDisplay(item.amount, item.unit, item.bottleSize, item.bottleUnit, item.bottleCount)}</td>
                              </tr>
                            ))}
@@ -4139,7 +4684,7 @@ export default function App() {
                                <div className="text-sm font-bold text-blue-600 w-12 flex-shrink-0">{item.shelf}</div>
                                <div className="min-w-0">
                                  <div className="font-bold text-slate-700 truncate">{item.chemicalName}</div>
-                                 <div className="text-xs text-slate-500 truncate">{item.manufacturer}</div>
+                                 <div className="text-xs text-slate-500 truncate">{getManufacturerName(item.manufacturer)}</div>
                                </div>
                              </div>
                              <div className="text-sm font-bold text-orange-600 flex-shrink-0">{formatBottleDisplay(item.amount, item.unit, item.bottleSize, item.bottleUnit, item.bottleCount)}</div>
@@ -4155,82 +4700,9 @@ export default function App() {
     );
   };
 
-  const renderSafetyStatusScreen = () => {
-    const stats = {};
-    const breakdownData = {}; 
-
-    inventory.filter(i => Number(i.amount) > 0).forEach(item => { // ✅ amount=0 항목 제외
-        const key = item.storage || '미지정';
-        const typeKey = getResolvedChemicalType(item, chemicals) || '미분류';
-        if (!stats[key]) stats[key] = {};
-        if (!stats[key][typeKey]) stats[key][typeKey] = 0;
-        stats[key][typeKey] += Number(item.amount);
-
-        if (!breakdownData[key]) breakdownData[key] = {};
-        if (!breakdownData[key][typeKey]) breakdownData[key][typeKey] = [];
-        breakdownData[key][typeKey].push({ name: item.chemicalName, lab: item.labName, amount: item.amount, unit: item.unit });
-    });
-
-    const toggleExpand = (storage, type) => {
-        const id = `${storage}_${type}`;
-        setExpandedStats(prev => ({ ...prev, [id]: !prev[id] }));
-    };
-
-    return (
-        <div className="space-y-8">
-            <div>
-                <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2 mb-4"><BarChart3 className="text-red-600" /> 성상별 보관 통계</h2>
-                <div className="bg-blue-50 text-blue-800 p-3 rounded-lg text-sm mb-6 flex items-start gap-2 border border-blue-200">
-                    <Info size={18} className="mt-0.5 flex-shrink-0"/>
-                    <p>리스트를 터치하면 <strong>어느 실험실의 어떤 물질이 더해져서 계산되었는지 상세 내역</strong>을 볼 수 있습니다.</p>
-                </div>
-                
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                    {Object.keys(stats).sort((a,b) => a.localeCompare(b,'ko')).map(storageName => (
-                        <div key={storageName} className="bg-white rounded-xl shadow border overflow-hidden">
-                            <h3 className="bg-slate-800 text-white p-4 font-bold">{storageName}</h3>
-                            <div className="p-2">
-                                {Object.keys(stats[storageName]).sort((a,b) => a.localeCompare(b,'ko')).map(type => {
-                                    const id = `${storageName}_${type}`;
-                                    const isExpanded = expandedStats[id];
-                                    return (
-                                        <div key={type} className="border-b last:border-0">
-                                            <button onClick={() => toggleExpand(storageName, type)} className="w-full py-3 px-2 flex justify-between items-center hover:bg-slate-50 transition">
-                                                <span className="font-medium text-slate-700 text-left">{type}</span>
-                                                <div className="flex items-center gap-2 flex-shrink-0">
-                                                    <span className="font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded">{stats[storageName][type].toLocaleString()} L</span>
-                                                    {isExpanded ? <ChevronDown size={16} className="text-slate-400"/> : <ChevronRight size={16} className="text-slate-400"/>}
-                                                </div>
-                                            </button>
-                                            {isExpanded && (
-                                                <div className="bg-slate-50 p-3 text-sm border-t border-slate-100 space-y-2">
-                                                    <p className="text-xs font-bold text-slate-400 mb-2">용량 구성 상세내역:</p>
-                                                    {[...breakdownData[storageName][type]].sort((a,b) => (a.name||'').localeCompare(b.name||'','ko')).map((detail) => (
-                                                        <div key={`${detail.name}_${detail.lab}`} className="flex justify-between items-center bg-white p-2 rounded shadow-sm border border-slate-100">
-                                                            <div className="flex flex-col min-w-0 pr-2">
-                                                                <span className="font-bold text-slate-700 truncate">{detail.name}</span>
-                                                                <span className="text-xs text-slate-500 truncate">{detail.lab}</span>
-                                                            </div>
-                                                            <span className="font-bold text-orange-600 flex-shrink-0">{detail.amount}{detail.unit}</span>
-                                                        </div>
-                                                    ))}
-                                                </div>
-                                            )}
-                                        </div>
-                                    )
-                                })}
-                            </div>
-                        </div>
-                    ))}
-                </div>
-            </div>
-        </div>
-    );
-  };
-
   // 승인화면 Firebase 저장 헬퍼
   const saveEditedRequest = async (updated, { approveAfterSave = false } = {}) => {
-    const normalizedAmount = Number(updated.amount);
+    const normalizedAmount = roundQty(updated.amount);
     if (!updated.chemicalName?.trim()) {
       showAlert("오류", "물질명을 입력해주세요.");
       return false;
@@ -4288,7 +4760,7 @@ export default function App() {
     }
 
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'requests', normalized.id), normalized);
+      await updateDoc(docRef('requests', normalized.id), normalized);
       setRequests(prev => prev.map(r => r.id === normalized.id ? normalized : r));
       setEditingRequest(null);
       invalidateLiveFetchCaches();
@@ -4298,7 +4770,7 @@ export default function App() {
       }
       showAlert("완료", "신청 내역이 수정되었습니다.");
       return true;
-    } catch(e) {
+    } catch {
       showAlert("오류", "수정 저장 실패");
       return false;
     }
@@ -4308,6 +4780,7 @@ export default function App() {
 
   // ── 공지사항 CRUD ──
   const handleSaveNotice = async () => {
+    if (isSubmitting) return; // 등록 버튼 연타로 같은 공지가 두 번 저장되는 것 방지
     if (!noticeForm.title.trim() || !noticeForm.content.trim()) {
       showAlert('안내', '제목과 내용을 입력해주세요.');
       return;
@@ -4322,11 +4795,12 @@ export default function App() {
     if (isDemoMode) {
       setNotices(prev => sortNoticeItems([{ ...newNotice, id: String(Date.now()) }, ...prev]));
     } else {
+      setIsSubmitting(true);
       try {
-        const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'notices'), newNotice);
-        setNotices(prev => sortNoticeItems([{ ...newNotice, id: docRef.id }, ...prev]));
+        const noticeDoc = await addDoc(colRef('notices'), newNotice);
+        setNotices(prev => sortNoticeItems([{ ...newNotice, id: noticeDoc.id }, ...prev]));
         noticesLoadedRef.current = true;
-      } catch(e) { showAlert('오류', '저장 실패'); return; }
+      } catch { showAlert('오류', '저장 실패'); return; } finally { setIsSubmitting(false); }
     }
     setNoticeForm({ title: '', content: '', important: false });
     showAlert('완료', '공지사항이 등록되었습니다.');
@@ -4339,10 +4813,10 @@ export default function App() {
         return;
       }
       try {
-        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'notices', id));
+        await deleteDoc(docRef('notices', id));
         setNotices(prev => prev.filter(n => n.id !== id));
         noticesLoadedRef.current = true;
-      } catch(e) { showAlert('오류', '삭제 실패'); }
+      } catch { showAlert('오류', '삭제 실패'); }
     });
   };
 
@@ -4368,8 +4842,6 @@ export default function App() {
         }
         return String(b.req.actionDate || '').localeCompare(String(a.req.actionDate || '')) || ((b.req.createdAt || 0) - (a.req.createdAt || 0));
       });
-    const approvedCount = requestStatusSummary.approvedCount;
-    const rejectedCount = requestStatusSummary.rejectedCount;
     const allocationDraftRows = editingRequest ? getEditableAllocationRows(editingRequest) : [];
     const allocationKeyword = allocationDraftRows.find(row => String(row.shelf || '').trim())?.shelf || (editingRequest?.shelf === '미지정' ? '' : (editingRequest?.shelf || ''));
     const shelfSuggestions = editingRequest
@@ -4378,183 +4850,123 @@ export default function App() {
     const editingFilteredChemicals = editingRequest?.chemicalName
       ? chemicals.filter(chem => matchesChemicalKeyword(chem.name, editingRequest.chemicalName)).sort((a,b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko'))
       : [...chemicals].sort((a,b) => String(a.name || '').localeCompare(String(b.name || ''), 'ko'));
-    const allocationDraftTotal = allocationDraftRows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
-    const allocationDraftRemaining = (Number(editingRequest?.amount) || 0) - allocationDraftTotal;
+    const allocationDraftTotal = roundQty(allocationDraftRows.reduce((sum, row) => sum + (Number(row.amount) || 0), 0));
+    const allocationDraftRemaining = roundQty((Number(editingRequest?.amount) || 0) - allocationDraftTotal);
     const editingRequestCompleteness = editingRequest ? getRequestCompleteness(editingRequest) : null;
-    const approvalTabTone = pendingReqs.length === 0 ? 'slate' : pendingIncompleteCount > 0 ? 'rose' : 'emerald';
-    const pendingTabActiveClass = approvalTabTone === 'rose'
-      ? 'border border-rose-200 bg-rose-100 text-rose-700'
-      : approvalTabTone === 'emerald'
-        ? 'border border-emerald-200 bg-emerald-100 text-emerald-700'
-        : 'border border-slate-200 bg-slate-100 text-slate-600';
 
     return (
-    <div className="space-y-4">
-      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+    <div className="space-y-3">
+      <div className="hidden md:flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div>
-          <h2 className="text-xl md:text-2xl font-bold text-slate-800">승인 대기 / 관리</h2>
-          <p className="text-sm text-slate-500 mt-1">승인 대기 항목은 실시간으로 갱신되고, 완료/반려 항목은 전체 내역 탭에서 최근 30일 범위만 불러옵니다.</p>
+          <h2 className="hidden md:block text-2xl font-bold text-slate-800">승인 대기 / 관리</h2>
+          <p className="hidden md:block text-sm text-slate-500 mt-1">승인 대기는 실시간으로 갱신되고, 전체 내역은 최근 30일만 불러옵니다.</p>
         </div>
-        <button onClick={() => loadRequestsOnce({ force: true, includeRecent: approvalViewTab === 'all' })} className="self-start px-3 py-2 rounded-lg border bg-white text-slate-700 font-bold text-sm hover:bg-slate-50 flex items-center gap-2">
+        <button onClick={() => loadRequestsOnce({ force: true, includeRecent: approvalViewTab === 'all' })} className="hidden md:flex self-start px-3 py-2 rounded-lg border bg-white text-slate-700 font-bold text-sm hover:bg-slate-50 items-center gap-2">
           <RotateCcw size={14}/> {isRequestsLoading ? '불러오는 중...' : '새로고침'}
         </button>
       </div>
 
-      <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-        <div className="flex gap-2 flex-wrap">
-          <button onClick={() => setApprovalViewTab('pending')} className={`px-4 py-2 rounded-lg font-bold text-sm transition ${approvalViewTab === 'pending' ? pendingTabActiveClass : 'bg-white border text-slate-600 hover:bg-slate-50'}`}>
-            대기 중 <span className={`ml-1 px-1.5 py-0.5 rounded-full text-xs font-bold ${approvalTabTone === 'rose' ? 'bg-white text-rose-600' : approvalTabTone === 'emerald' ? 'bg-white text-emerald-600' : 'bg-white text-slate-500'}`}>{pendingReqs.length}</span>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex rounded-lg bg-slate-100 p-1">
+          <button onClick={() => setApprovalViewTab('pending')} className={`px-3 py-1.5 rounded-md font-bold text-sm transition ${approvalViewTab === 'pending' ? 'bg-white shadow-sm text-slate-900' : 'text-slate-500'}`}>
+            대기 중 <span className={`ml-0.5 ${pendingIncompleteCount > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{pendingReqs.length}</span>
           </button>
-          <button onClick={() => setApprovalViewTab('all')} className={`px-4 py-2 rounded-lg font-bold text-sm transition ${approvalViewTab === 'all' ? 'bg-slate-700 text-white' : 'bg-white border text-slate-600 hover:bg-slate-50'}`}>
+          <button onClick={() => setApprovalViewTab('all')} className={`px-3 py-1.5 rounded-md font-bold text-sm transition ${approvalViewTab === 'all' ? 'bg-white shadow-sm text-slate-900' : 'text-slate-500'}`}>
             전체 내역
           </button>
         </div>
-        <div className="flex gap-2 flex-wrap">
-          <button onClick={() => setApprovalQuickFilter('all')} className={`px-3 py-2 rounded-lg text-xs font-bold border transition ${approvalQuickFilter === 'all' ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'}`}>전체 보기</button>
-          <button onClick={() => setApprovalQuickFilter('needs_attention')} className={`px-3 py-2 rounded-lg text-xs font-bold border transition ${approvalQuickFilter === 'needs_attention' ? 'bg-rose-600 text-white border-rose-600' : 'bg-white text-rose-700 border-rose-200 hover:bg-rose-50'}`}>미지정 보완 필요</button>
-          <button onClick={() => setApprovalQuickFilter('complete')} className={`px-3 py-2 rounded-lg text-xs font-bold border transition ${approvalQuickFilter === 'complete' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'}`}>입력 완료만</button>
+        <div className="flex gap-1.5 flex-wrap">
+          <button onClick={() => setApprovalQuickFilter('all')} className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${approvalQuickFilter === 'all' ? 'bg-slate-800 text-white border-slate-800' : 'bg-white text-slate-600 border-slate-200'}`}>전체</button>
+          <button onClick={() => setApprovalQuickFilter('needs_attention')} className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${approvalQuickFilter === 'needs_attention' ? 'bg-rose-600 text-white border-rose-600' : 'bg-white text-rose-700 border-rose-200'}`}>보완 필요{approvalViewTab === 'pending' && pendingIncompleteCount > 0 ? ` ${pendingIncompleteCount}` : ''}</button>
+          <button onClick={() => setApprovalQuickFilter('complete')} className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${approvalQuickFilter === 'complete' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-emerald-700 border-emerald-200'}`}>입력 완료{approvalViewTab === 'pending' && pendingCompleteCount > 0 ? ` ${pendingCompleteCount}` : ''}</button>
         </div>
+        <button onClick={() => loadRequestsOnce({ force: true, includeRecent: approvalViewTab === 'all' })} className="md:hidden ml-auto p-2 rounded-lg border bg-white text-slate-600" aria-label="새로고침"><RotateCcw size={14} className={isRequestsLoading ? 'animate-spin' : ''} /></button>
       </div>
 
-      {approvalViewTab === 'pending' && pendingReqs.length > 0 && (
-        <div className={`rounded-xl border px-4 py-3 text-sm ${pendingIncompleteCount > 0 ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}`}>
-          {pendingIncompleteCount > 0
-            ? `미지정 항목이 있는 신청 ${pendingIncompleteCount}건을 상단에 우선 배치했습니다.${pendingRequestCompletenessSummary.topMissingField ? ` 가장 많이 비어 있는 항목은 ${pendingRequestCompletenessSummary.topMissingField}입니다.` : ''}`
-            : '현재 승인 대기 신청은 모두 제조사·선반 등 핵심 항목이 입력된 상태입니다.'}
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
-        <button type="button" onClick={() => { setApprovalViewTab('pending'); setApprovalQuickFilter('all'); }} className={`rounded-xl border p-4 text-left transition ${approvalTabTone === 'rose' ? 'border-rose-200 bg-rose-50 hover:bg-rose-100/80' : approvalTabTone === 'emerald' ? 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100/80' : 'border-slate-200 bg-white hover:bg-slate-50'}`}>
-          <div className={`text-xs font-bold ${approvalTabTone === 'rose' ? 'text-rose-700' : approvalTabTone === 'emerald' ? 'text-emerald-700' : 'text-slate-500'}`}>승인 대기</div>
-          <div className={`mt-1 text-2xl font-bold ${approvalTabTone === 'rose' ? 'text-rose-600' : approvalTabTone === 'emerald' ? 'text-emerald-600' : 'text-slate-800'}`}>{pendingReqs.length}</div>
-          <div className={`text-xs mt-1 ${approvalTabTone === 'rose' ? 'text-rose-500' : approvalTabTone === 'emerald' ? 'text-emerald-600' : 'text-slate-400'}`}>{pendingIncompleteCount > 0 ? '미지정 항목이 있어 우선 보완 필요' : '핵심 입력값이 모두 채워진 상태'}</div>
-        </button>
-        <button type="button" onClick={() => { setApprovalViewTab('pending'); setApprovalQuickFilter('needs_attention'); }} className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-left hover:bg-rose-100/80 transition">
-          <div className="text-xs font-bold text-rose-700">보완 필요</div>
-          <div className="mt-1 text-2xl font-bold text-rose-600">{pendingIncompleteCount}</div>
-          <div className="text-xs text-rose-500 mt-1">제조사·선반 등 미지정 항목이 있는 신청</div>
-        </button>
-        <button type="button" onClick={() => { setApprovalViewTab('pending'); setApprovalQuickFilter('complete'); }} className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-left hover:bg-emerald-100/80 transition">
-          <div className="text-xs font-bold text-emerald-700">입력 완료</div>
-          <div className="mt-1 text-2xl font-bold text-emerald-600">{pendingCompleteCount}</div>
-          <div className="text-xs text-emerald-600 mt-1">바로 검토·승인하기 좋은 신청</div>
-        </button>
-        <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
-          <div className="text-xs font-bold text-blue-700">완료 / 반려</div>
-          <div className="mt-1 text-2xl font-bold text-blue-600">{approvedCount + rejectedCount}</div>
-          <div className="text-xs text-blue-500 mt-1">승인 {approvedCount} · 반려 {rejectedCount}</div>
-        </div>
-      </div>
-
-      <div className="md:hidden space-y-3">
+      {/* 모바일: 한 건당 짧은 카드 */}
+      <div className="md:hidden space-y-2">
         {displayReqs.length === 0 ? (
-          <div className="bg-white rounded-xl border p-8 text-center text-slate-500">항목이 없습니다.</div>
-        ) : displayReqs.map(({ req, completeness }) => (
-          <div key={req.id} className={`rounded-xl border shadow-sm p-4 space-y-3 ${completeness.cardClass}`}>
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className={`px-2 py-1 rounded text-xs font-bold ${req.type === 'IN' ? 'bg-green-600 text-white' : 'bg-red-600 text-white'}`}>{req.type === 'IN' ? '반입' : '반출'}</span>
-                  <span className={`px-2 py-1 rounded text-[11px] font-bold ${completeness.badgeClass}`}>{completeness.badgeLabel}</span>
-                  {req.inventoryLocked && <span className="px-2 py-1 rounded text-[11px] font-bold bg-amber-100 text-amber-700">재고 유지 편집</span>}
-                </div>
-                <div className="mt-2 font-bold text-slate-800">{req.chemicalName}</div>
-                <div className="text-xs text-slate-500 mt-1">{req.storage} · {req.labName}</div>
-              </div>
-              <div className="text-right">
-                <div className="text-xs font-bold text-slate-700">{req.actionDate || req.date || '-'}</div>
-                <div className="mt-2">
-                  {req.status === 'PENDING' && <span className="px-1.5 py-0.5 bg-yellow-100 text-yellow-700 rounded text-xs font-bold">대기중</span>}
-                  {req.status === 'APPROVED' && <span className="px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-bold">승인됨</span>}
-                  {req.status === 'REJECTED' && <span className="px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-bold">반려됨</span>}
-                </div>
-              </div>
+          <div className="bg-white rounded-xl border p-6 text-center text-slate-500 text-sm">항목이 없습니다.</div>
+        ) : displayReqs.map(({ req, completeness }) => {
+          const busy = processingRequestIds.has(String(req.id));
+          return (
+          <div key={req.id} className={`rounded-xl border bg-white px-3 py-2.5 ${completeness.isComplete ? 'border-slate-200' : 'border-rose-300'}`}>
+            <div className="flex items-center gap-1.5 text-xs">
+              <TypeBadge type={req.type} />
+              <span className="font-bold text-slate-700">{formatDateWithWeekday(req.actionDate || req.date)}</span>
+              <span className="text-slate-400 truncate">· {req.storage}</span>
+              <span className="ml-auto flex-shrink-0"><StatusBadge status={req.status} /></span>
             </div>
-            <div className={`rounded-lg border px-3 py-2 text-[11px] font-semibold ${completeness.badgeClass} ${completeness.helperClass}`}>
-              {completeness.helperText}
+            <div className="mt-1.5 flex items-baseline justify-between gap-2">
+              <span className="font-bold text-slate-800 truncate">{req.chemicalName}</span>
+              <span className="font-bold text-blue-700 whitespace-nowrap">{formatBottleDisplay(req.amount, req.unit, req.bottleSize, req.bottleUnit, req.bottleCount)}</span>
             </div>
-            <div className="grid grid-cols-2 gap-2 text-sm">
-              <div className="rounded-lg bg-white/70 p-2"><div className="text-[11px] text-slate-400">수량</div><div className="font-bold text-blue-700">{formatBottleDisplay(req.amount, req.unit, req.bottleSize, req.bottleUnit, req.bottleCount, true)}</div></div>
-              <div className="rounded-lg bg-white/70 p-2"><div className="text-[11px] text-slate-400">내선</div><div className="text-slate-700">{req.ext || '-'}</div></div>
-              <div className="rounded-lg bg-white/70 p-2 col-span-2"><div className="text-[11px] text-slate-400">제조사 / 선반</div><div className="text-slate-700">{req.manufacturer || '-'} · {getRequestShelfDisplay(req)}</div></div>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {req.status === 'PENDING' && <>
-                <button disabled={processingRequestIds.has(String(req.id))} onClick={() => setEditingRequest(toEditableRequest(req))} className="flex-1 min-w-[90px] px-3 py-2 rounded-lg bg-blue-100 text-blue-700 font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed">수정</button>
-                <button disabled={processingRequestIds.has(String(req.id))} onClick={() => approveRequest(req)} className="flex-1 min-w-[90px] px-3 py-2 rounded-lg bg-green-600 text-white font-bold text-sm disabled:opacity-60 disabled:cursor-not-allowed">{processingRequestIds.has(String(req.id)) ? '처리 중...' : (req.inventoryLocked ? '승인(재고 유지)' : '승인')}</button>
-                <button disabled={processingRequestIds.has(String(req.id))} onClick={() => rejectRequest(req.id)} className="flex-1 min-w-[90px] px-3 py-2 rounded-lg bg-red-500 text-white font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed">거절</button>
+            <div className="text-xs text-slate-500 truncate">{req.labName} · {getManufacturerName(req.manufacturer) || '제조사 -'} · 선반 {getRequestShelfDisplay(req)}</div>
+            {!completeness.isComplete && <div className="text-[11px] font-bold text-rose-600 mt-0.5">{completeness.helperText}</div>}
+            {req.inventoryLocked && <div className="text-[11px] font-bold text-amber-700 mt-0.5">재고 유지 편집 모드</div>}
+            <div className="flex gap-1.5 mt-2">
+              {req.status === 'PENDING' ? <>
+                <button disabled={busy} onClick={() => setEditingRequest(toEditableRequest(req))} className="flex-1 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-bold text-xs disabled:opacity-50">수정</button>
+                <button disabled={busy} onClick={() => approveRequest(req)} className="flex-[2] py-1.5 rounded-lg bg-emerald-600 text-white font-bold text-xs disabled:opacity-60">{busy ? '처리 중...' : (req.inventoryLocked ? '승인(재고 유지)' : '승인')}</button>
+                <button disabled={busy} onClick={() => rejectRequest(req.id)} className="flex-1 py-1.5 rounded-lg bg-rose-50 text-rose-600 border border-rose-200 font-bold text-xs disabled:opacity-50">거절</button>
+              </> : <>
+                <button onClick={() => recycleRequestToPending(req)} className="flex-1 py-1.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 font-bold text-xs">↺ 대기로 이동</button>
+                <button onClick={() => handleDeleteRequest(req)} className="flex-1 py-1.5 rounded-lg bg-rose-50 text-rose-600 border border-rose-200 font-bold text-xs">완전 삭제</button>
               </>}
-              {req.status !== 'PENDING' && (
-                <div className="flex gap-2 w-full">
-                  <button onClick={() => recycleRequestToPending(req)} className="flex-1 px-3 py-2 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 font-bold text-sm">↺ 대기로 이동</button>
-                  <button onClick={() => handleDeleteRequest(req)} className="flex-1 px-3 py-2 rounded-lg bg-red-50 text-red-600 border border-red-200 font-bold text-sm">🗑 완전 삭제</button>
-                </div>
-              )}
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
 
-      <div className="hidden md:block bg-white rounded-xl shadow border overflow-x-auto">
-        <table className="w-full text-left text-sm whitespace-nowrap min-w-[860px]">
-          <thead className="bg-slate-50 border-b">
+      {/* PC: 촘촘한 표 (짧은 열은 내용 너비만큼만, 물질 열이 나머지 차지) */}
+      <div className="hidden md:block bg-white rounded-xl shadow-sm border overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead className="bg-slate-50 border-b text-xs text-slate-500">
             <tr>
-              <th className="p-2 md:p-3">구분</th>
-              <th className="p-2 md:p-3">반출입일</th>
-              <th className="p-2 md:p-3">저장소/실험실</th>
-              <th className="p-2 md:p-3">내선</th>
-              <th className="p-2 md:p-3">물질/수량</th>
-              <th className="p-2 md:p-3">상태</th>
-              <th className="p-2 md:p-3 text-center">작업</th>
+              <th className="px-2 py-2 w-px whitespace-nowrap">구분</th>
+              <th className="px-2 py-2 w-px whitespace-nowrap">반출입일</th>
+              <th className="px-2 py-2 w-px whitespace-nowrap">저장소 / 실험실</th>
+              <th className="px-2 py-2">물질 / 수량</th>
+              <th className="px-2 py-2 w-px whitespace-nowrap">상태</th>
+              <th className="px-2 py-2 w-px whitespace-nowrap text-center">작업</th>
             </tr>
           </thead>
           <tbody className="divide-y">
             {displayReqs.length === 0 ? (
-                <tr><td colSpan="7" className="p-8 text-center text-slate-500">항목이 없습니다.</td></tr>
+                <tr><td colSpan="6" className="p-6 text-center text-slate-500">항목이 없습니다.</td></tr>
             ) : (
-                displayReqs.map(({ req, completeness }) => (
-                <tr key={req.id} className={completeness.rowClass}>
-                    <td className="p-2 md:p-3"><span className={`px-1.5 py-0.5 rounded text-xs font-bold ${req.type === 'IN' ? 'bg-green-600 text-white' : 'bg-red-600 text-white'}`}>{req.type === 'IN' ? '반입' : '반출'}</span></td>
-                    <td className="p-2 md:p-3 text-xs font-bold text-slate-700">{req.actionDate || req.date || '-'}</td>
-                    <td className="p-2 md:p-3"><div className="font-bold text-xs">{req.storage}</div><div className="text-xs text-slate-500">{req.labName}</div></td>
-                    <td className="p-2 md:p-3 text-xs text-slate-600 font-medium">{req.ext || '-'}</td>
-                    <td className="p-2 md:p-3">
-                      <div className="font-bold text-xs">{req.chemicalName}</div>
-                      <div className="text-xs text-blue-600">{formatBottleDisplay(req.amount, req.unit, req.bottleSize, req.bottleUnit, req.bottleCount, true)}</div>
-                      <div className="text-xs text-slate-500">{req.manufacturer || '-'} · {getRequestShelfDisplay(req)}</div>
-                      <div className={`mt-1 text-[11px] font-bold ${completeness.helperClass}`}>{completeness.helperText}</div>
-                      {req.inventoryLocked && <div className="mt-1 text-[11px] text-amber-700 font-bold">재고 유지 편집 모드</div>}
+                displayReqs.map(({ req, completeness }) => {
+                const busy = processingRequestIds.has(String(req.id));
+                return (
+                <tr key={req.id} className={completeness.isComplete ? 'hover:bg-slate-50' : 'bg-rose-50/50'}>
+                    <td className="px-2 py-1.5 whitespace-nowrap"><TypeBadge type={req.type} /></td>
+                    <td className="px-2 py-1.5 whitespace-nowrap text-xs font-bold text-slate-700">{formatDateWithWeekday(req.actionDate || req.date)}</td>
+                    <td className="px-2 py-1.5 whitespace-nowrap text-xs"><span className="font-bold">{req.storage}</span><div className="text-slate-500">{req.labName}</div></td>
+                    <td className="px-2 py-1.5 text-xs">
+                      <div><span className="font-bold text-slate-800">{req.chemicalName}</span> <span className="font-bold text-blue-600 whitespace-nowrap">{formatBottleDisplay(req.amount, req.unit, req.bottleSize, req.bottleUnit, req.bottleCount)}</span></div>
+                      <div className="text-slate-500">{getManufacturerName(req.manufacturer) || '제조사 -'} · 선반 {getRequestShelfDisplay(req)}</div>
+                      {!completeness.isComplete && <div className="text-[11px] font-bold text-rose-600">{completeness.helperText}</div>}
+                      {req.inventoryLocked && <div className="text-[11px] text-amber-700 font-bold">재고 유지 편집 모드</div>}
                     </td>
-
-                    <td className="p-2 md:p-3">
-                      <div className="flex flex-col gap-1">
-                        <div>
-                          {req.status === 'PENDING' && <span className="px-1.5 py-0.5 bg-yellow-100 text-yellow-700 rounded text-xs font-bold">대기중</span>}
-                          {req.status === 'APPROVED' && <span className="px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-bold">승인됨</span>}
-                          {req.status === 'REJECTED' && <span className="px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-bold">반려됨</span>}
-                        </div>
-                        <span className={`inline-flex w-fit px-1.5 py-0.5 rounded text-[11px] font-bold ${completeness.badgeClass}`}>{completeness.badgeLabel}</span>
-                      </div>
-                    </td>
-                    <td className="p-2 md:p-3 text-center">
+                    <td className="px-2 py-1.5 whitespace-nowrap"><StatusBadge status={req.status} /></td>
+                    <td className="px-2 py-1.5 whitespace-nowrap">
                         <div className="flex justify-center gap-1">
                         {req.status === 'PENDING' && <>
-                          <button disabled={processingRequestIds.has(String(req.id))} onClick={() => setEditingRequest(toEditableRequest(req))} className="p-1.5 bg-blue-100 text-blue-700 rounded hover:bg-blue-200 transition disabled:opacity-50 disabled:cursor-not-allowed" title="내용 수정"><Edit2 size={15}/></button>
-                          <button disabled={processingRequestIds.has(String(req.id))} onClick={() => approveRequest(req)} className="p-1.5 bg-green-500 text-white rounded hover:bg-green-600 transition disabled:opacity-60 disabled:cursor-not-allowed" title={processingRequestIds.has(String(req.id)) ? '처리 중...' : (req.inventoryLocked ? '승인(재고 유지)' : '승인')}>{processingRequestIds.has(String(req.id)) ? <RotateCcw size={15} className="animate-spin"/> : <CheckCircle size={15}/>}</button>
-                          <button disabled={processingRequestIds.has(String(req.id))} onClick={() => rejectRequest(req.id)} className="p-1.5 bg-red-500 text-white rounded hover:bg-red-600 transition disabled:opacity-50 disabled:cursor-not-allowed" title="거절"><XCircle size={15}/></button>
-                          <button disabled={processingRequestIds.has(String(req.id))} onClick={() => handleDeleteRequest(req)} className="p-1.5 bg-slate-100 text-slate-500 rounded hover:bg-red-100 hover:text-red-600 transition disabled:opacity-50 disabled:cursor-not-allowed" title="삭제"><Trash2 size={15}/></button>
+                          <button disabled={busy} onClick={() => setEditingRequest(toEditableRequest(req))} className="p-1.5 bg-blue-100 text-blue-700 rounded hover:bg-blue-200 transition disabled:opacity-50" title="내용 수정"><Edit2 size={15}/></button>
+                          <button disabled={busy} onClick={() => approveRequest(req)} className="p-1.5 bg-green-500 text-white rounded hover:bg-green-600 transition disabled:opacity-60" title={busy ? '처리 중...' : (req.inventoryLocked ? '승인(재고 유지)' : '승인')}>{busy ? <RotateCcw size={15} className="animate-spin"/> : <CheckCircle size={15}/>}</button>
+                          <button disabled={busy} onClick={() => rejectRequest(req.id)} className="p-1.5 bg-red-500 text-white rounded hover:bg-red-600 transition disabled:opacity-50" title="거절"><XCircle size={15}/></button>
+                          <button disabled={busy} onClick={() => handleDeleteRequest(req)} className="p-1.5 bg-slate-100 text-slate-500 rounded hover:bg-red-100 hover:text-red-600 transition disabled:opacity-50" title="삭제"><Trash2 size={15}/></button>
                         </>}
-                        {req.status !== 'PENDING' && (
-                          <>
+                        {req.status !== 'PENDING' && <>
                             <button onClick={() => recycleRequestToPending(req)} className="p-1.5 bg-amber-50 text-amber-700 rounded hover:bg-amber-100 transition border border-amber-200" title="승인 대기로 이동(재고 유지)"><RotateCcw size={15}/></button>
                             <button onClick={() => handleDeleteRequest(req)} className="p-1.5 bg-red-50 text-red-500 rounded hover:bg-red-100 transition border border-red-200" title="완전 삭제(재고 롤백)"><Trash2 size={15}/></button>
-                          </>
-                        )}
+                        </>}
                         </div>
                     </td>
                 </tr>
-                ))
+                );
+                })
             )}
           </tbody>
         </table>
@@ -4638,7 +5050,7 @@ export default function App() {
                 <div>
                   <label className="text-xs font-bold text-slate-600 mb-1 block">단위</label>
                   <select className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500" value={editingRequest.unit} onChange={e=>setEditingRequest({...editingRequest, unit: e.target.value})}>
-                    {['L', 'kg', 'mL', 'g', 'Can', 'Bottle'].map(u => <option key={u}>{u}</option>)}
+                    {QTY_UNITS.map(u => <option key={u}>{u}</option>)}
                   </select>
                 </div>
               </div>
@@ -4646,7 +5058,7 @@ export default function App() {
                 <div>
                   <label className="text-xs font-bold text-slate-600 mb-1 block">성상(물질 유형)</label>
                   <select className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500" value={editingRequest.chemType || ''} onChange={e=>setEditingRequest({...editingRequest, chemType: e.target.value})}>
-                    {['1석유류(비)', '1석유류(수)', '알코올류', '2석유류(비)', '2석유류(수)', '3석유류(비)', '3석유류(수)', '4석유류', '동식물유', '특수인화물', '유독물질', '해당없음'].map(t => <option key={t} value={t}>{t}</option>)}
+                    {CHEM_TYPE_OPTIONS.map(t => <option key={t} value={t}>{t}</option>)}
                   </select>
                 </div>
                 <div>
@@ -4734,9 +5146,9 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap gap-3 text-[11px] font-medium">
-                    <span className="text-slate-600">배치 합계: {allocationDraftTotal}{editingRequest.unit || 'L'}</span>
+                    <span className="text-slate-600">배치 합계: {formatQty(allocationDraftTotal)}{editingRequest.unit || 'L'}</span>
                     <span className={allocationDraftRemaining === 0 ? 'text-emerald-700' : 'text-amber-700'}>
-                      남은 수량: {allocationDraftRemaining}{editingRequest.unit || 'L'}
+                      남은 수량: {formatQty(allocationDraftRemaining)}{editingRequest.unit || 'L'}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500">퀵 버튼은 단일 선반 선택용입니다. 다른 선반을 추가하려면 + 선반 추가를 눌러 직접 입력하세요.</p>
@@ -4756,21 +5168,82 @@ export default function App() {
     </div>
   );};
 
-  const renderMyRequestsScreen = () => (
+  const renderMyRequestsScreen = () => {
+    // ✅ 이 기기에 기억된 실험실의 신청만 표시 (다른 실험실 신청은 보이지 않게)
+    const viewLab = myLab;
+    const myRequests = viewLab
+      ? requests.filter(req => req.storage === viewLab.storage && req.labName === viewLab.labName)
+      : [];
+    const labsForStorage = viewLab ? labs.filter(l => l.storage === viewLab.storage).sort((a, b) => String(a.name).localeCompare(String(b.name), 'ko')) : [];
+    const pendingMine = myRequests.filter(req => req.status === 'PENDING').length;
+    const today = getTodayString();
+    // 오늘 이후 예정이고 반려되지 않은 신청 → 캘린더 추가 버튼 표시
+    const calendarEventFor = (req) => {
+      if (req.status === 'REJECTED' || String(req.actionDate || '') < today) return null;
+      return groupCalendarEvents([{ ...req, amountText: `${formatQty(req.amount)}${req.unit || 'L'}` }])[0] || null;
+    };
+    const CalendarButton = ({ req, compact }) => {
+      const ev = calendarEventFor(req);
+      if (!ev) return null;
+      return (
+        <button type="button" onClick={() => downloadIcsFile([ev])} title={`${formatDateWithWeekday(ev.date)} ${ev.hours.start}~${ev.hours.end} 캘린더에 추가`}
+          className={`inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 font-bold hover:bg-indigo-100 ${compact ? 'px-2 py-1 text-[11px]' : 'px-3 py-2 text-xs w-full justify-center'}`}>
+          📅 {compact ? '캘린더' : `캘린더에 추가 (${ev.hours.start}~${ev.hours.end})`}
+        </button>
+      );
+    };
+
+    return (
     <>
       <div className="space-y-4">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div>
             <h2 className="text-xl md:text-2xl font-bold text-slate-800 flex items-center gap-2"><History className="text-blue-600"/> 신청 현황</h2>
-            <p className="text-sm text-slate-500 mt-1">연구실 사용자는 신청 내역을 삭제할 수 없으며, 최근 30일 + 승인 대기 신청만 불러옵니다. 상태가 바뀌지 않았다면 새로고침을 눌러 주세요.</p>
+            <p className="text-sm text-slate-500 mt-1">선택한 실험실의 최근 30일 신청과 승인 대기 신청이 보입니다. 상태가 바뀌지 않았다면 새로고침을 눌러 주세요.</p>
           </div>
           <button onClick={() => loadRequestsOnce({ force: true })} className="self-start px-3 py-2 rounded-lg border bg-white text-slate-700 font-bold text-sm hover:bg-slate-50 flex items-center gap-2">
             <RotateCcw size={14}/> {isRequestsLoading ? '불러오는 중...' : '새로고침'}
           </button>
         </div>
 
-        <div className="md:hidden space-y-3">
-          {requests.map(req => (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 flex flex-col md:flex-row md:items-end gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1">
+            <label className="flex flex-col gap-1">
+              <span className="text-xs font-bold text-slate-500">저장소</span>
+              <select className="border border-slate-300 p-2.5 rounded-xl bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                value={viewLab?.storage || ''}
+                onChange={e => { const storage = e.target.value; const first = labs.filter(l => l.storage === storage).sort((x, y) => String(x.name).localeCompare(String(y.name), 'ko'))[0]; saveMyLab(storage, first ? first.name : null); }}>
+                <option value="">저장소 선택</option>
+                {STORAGE_NAMES.map(st => <option key={st} value={st}>{st}</option>)}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-xs font-bold text-slate-500">실험실</span>
+              <select className="border border-slate-300 p-2.5 rounded-xl bg-white focus:ring-2 focus:ring-blue-500 focus:outline-none disabled:bg-slate-100"
+                value={viewLab?.labName || ''} disabled={!viewLab}
+                onChange={e => saveMyLab(viewLab.storage, e.target.value)}>
+                {labsForStorage.map(l => <option key={l.id} value={l.name}>{l.name}</option>)}
+              </select>
+            </label>
+          </div>
+          {viewLab && (
+            <div className="text-xs text-slate-500 md:pb-3 md:whitespace-nowrap">
+              {myRequests.length}건{pendingMine > 0 && <> · <span className="font-bold text-amber-600">대기 {pendingMine}건</span></>} · <span className="text-emerald-600 font-bold">이 기기에 기억됨</span>
+            </div>
+          )}
+        </div>
+
+        {renderCalendarBanner()}
+
+        {!viewLab && (
+          <div className="bg-white rounded-xl border p-8 text-center text-slate-500">
+            위에서 저장소와 실험실을 선택하면 해당 실험실의 신청 내역만 보입니다.
+            <div className="text-xs text-slate-400 mt-1">한 번 선택하면 이 기기에 기억되어 다음부터 자동으로 표시됩니다.</div>
+          </div>
+        )}
+
+        <div className={viewLab ? "md:hidden space-y-3" : "hidden"}>
+          {myRequests.map(req => (
             <div key={req.id} className="bg-white rounded-xl border shadow-sm p-4 space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -4781,15 +5254,16 @@ export default function App() {
               </div>
               <div className="grid grid-cols-2 gap-2 text-sm">
                 <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">신청일</div><div className="text-slate-700">{req.actionDate || req.date || '-'}</div></div>
-                <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">상태</div><div>{req.status === 'PENDING' && <span className="px-1.5 py-0.5 bg-yellow-100 text-yellow-700 rounded text-xs font-bold">대기중</span>}{req.status === 'APPROVED' && <span className="px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-bold">승인됨</span>}{req.status === 'REJECTED' && <span className="px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-bold">반려됨</span>}</div></div>
+                <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">상태</div><div><StatusBadge status={req.status} /></div></div>
+                <div className="col-span-2"><CalendarButton req={req} /></div>
                 <div className="rounded-lg bg-slate-50 p-2 col-span-2"><div className="text-[11px] text-slate-400">수량 / 제조사</div><div className="font-medium text-slate-700">{formatBottleDisplay(req.amount, req.unit, req.bottleSize, req.bottleUnit, req.bottleCount)} · {req.manufacturer || '-'}</div></div>
               </div>
             </div>
           ))}
-          {requests.length === 0 && <div className="bg-white rounded-xl border p-8 text-center text-slate-500">신청 내역이 없습니다.</div>}
+          {viewLab && myRequests.length === 0 && <div className="bg-white rounded-xl border p-8 text-center text-slate-500">신청 내역이 없습니다.</div>}
         </div>
 
-        <div className="hidden md:block bg-white rounded-xl shadow border overflow-x-auto">
+        <div className={viewLab ? "hidden md:block bg-white rounded-xl shadow border overflow-x-auto" : "hidden"}>
           <table className="w-full text-left text-sm whitespace-nowrap min-w-[520px]">
             <thead className="bg-slate-50 border-b">
               <tr>
@@ -4801,7 +5275,7 @@ export default function App() {
               </tr>
             </thead>
             <tbody className="divide-y">
-              {requests.map(req => (
+              {myRequests.map(req => (
                 <tr key={req.id} className="hover:bg-slate-50 transition">
                   <td className="p-2 md:p-3 text-xs text-slate-600">{req.actionDate || req.date}</td>
                   <td className="p-2 md:p-3"><span className={`px-1.5 py-0.5 rounded text-xs font-bold ${req.type === 'IN' ? 'bg-green-600 text-white' : 'bg-red-600 text-white'}`}>{req.type === 'IN' ? '반입' : '반출'}</span></td>
@@ -4814,19 +5288,18 @@ export default function App() {
                       <div className="text-xs text-slate-500">{req.manufacturer}</div>
                   </td>
                   <td className="p-2 md:p-3 text-center">
-                      {req.status === 'PENDING' && <span className="px-1.5 py-0.5 bg-yellow-100 text-yellow-700 rounded text-xs font-bold">대기중</span>}
-                      {req.status === 'APPROVED' && <span className="px-1.5 py-0.5 bg-blue-100 text-blue-700 rounded text-xs font-bold">승인됨</span>}
-                      {req.status === 'REJECTED' && <span className="px-1.5 py-0.5 bg-red-100 text-red-700 rounded text-xs font-bold">반려됨</span>}
+                      <div className="flex flex-col items-center gap-1"><StatusBadge status={req.status} /><CalendarButton req={req} compact /></div>
                   </td>
                 </tr>
               ))}
-              {requests.length === 0 && <tr><td colSpan="5" className="p-8 text-center text-slate-500">신청 내역이 없습니다.</td></tr>}
+              {viewLab && myRequests.length === 0 && <tr><td colSpan="5" className="p-8 text-center text-slate-500">신청 내역이 없습니다.</td></tr>}
             </tbody>
           </table>
         </div>
       </div>
     </>
-  );
+    );
+  };
 
   const renderHistoryScreen = () => {
     const filteredHistory = expandedHistoryEntries.filter(h => {
@@ -4837,14 +5310,11 @@ export default function App() {
         return true;
     });
 
-    const totalInAmount = filteredHistory
-        .filter(h => h.type === 'IN')
-        .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-    const totalOutAmount = filteredHistory
-        .filter(h => h.type === 'OUT')
-        .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-    const splitRowCount = filteredHistory.filter(h => (h.splitHistoryCount || 1) > 1).length;
-    const groupedSplitCount = new Set(filteredHistory.filter(h => (h.splitHistoryCount || 1) > 1).map(h => h.historyGroupId || h.originalReqId || h.id)).size;
+    const totalInText = formatUnitTotals(sumByBaseUnit(filteredHistory.filter(h => h.type === 'IN')));
+    const totalOutText = formatUnitTotals(sumByBaseUnit(filteredHistory.filter(h => h.type === 'OUT')));
+    const moveAdjustCount = filteredHistory.filter(h => h.type === 'MOVE' || h.type === 'ADJUST').length;
+    const historyMayBeTruncated = history.length >= HISTORY_DEFAULT_LIMIT;
+    const historyAmountText = (h) => `${h.type === 'ADJUST' && Number(h.amount) > 0 ? '+' : ''}${formatQty(h.amount)}${h.unit || 'L'}`;
 
     return (
         <>
@@ -4864,20 +5334,26 @@ export default function App() {
                 </div>
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
                     <div className="text-xs font-bold text-emerald-700">반입 합계</div>
-                    <div className="mt-1 text-2xl font-bold text-emerald-700">{totalInAmount.toFixed(2)}</div>
-                    <div className="mt-1 text-xs text-emerald-600">숫자 형식으로 CSV 내보내기 지원</div>
+                    <div className="mt-1 text-2xl font-bold text-emerald-700">{totalInText}</div>
+                    <div className="mt-1 text-xs text-emerald-600">mL·g는 L·kg로 환산해 합산</div>
                 </div>
                 <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
                     <div className="text-xs font-bold text-rose-700">반출 합계</div>
-                    <div className="mt-1 text-2xl font-bold text-rose-700">{totalOutAmount.toFixed(2)}</div>
-                    <div className="mt-1 text-xs text-rose-600">엑셀 계산용 드래그/합산에 맞춘 수량 열</div>
+                    <div className="mt-1 text-2xl font-bold text-rose-700">{totalOutText}</div>
+                    <div className="mt-1 text-xs text-rose-600">mL·g는 L·kg로 환산해 합산</div>
                 </div>
                 <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
-                    <div className="text-xs font-bold text-blue-700">분할 선반 행</div>
-                    <div className="mt-1 text-2xl font-bold text-blue-700">{splitRowCount}</div>
-                    <div className="mt-1 text-xs text-blue-600">분할 승인 묶음 {groupedSplitCount}건</div>
+                    <div className="text-xs font-bold text-blue-700">선반 이동 · 재고 보정</div>
+                    <div className="mt-1 text-2xl font-bold text-blue-700">{moveAdjustCount}</div>
+                    <div className="mt-1 text-xs text-blue-600">점검 보고 시 근거 자료로 활용</div>
                 </div>
             </div>
+
+            {historyMayBeTruncated && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+                    조회 기간의 기록이 많아 <b>최근 {HISTORY_DEFAULT_LIMIT}건까지만</b> 불러왔습니다. 보고서용 CSV는 기간을 한 달 단위로 좁혀서 내려받아 주세요.
+                </div>
+            )}
 
             <div className="bg-white p-4 rounded-xl shadow-sm border flex flex-wrap gap-3 items-center">
                 <div className="flex items-center gap-2 border p-2 rounded bg-slate-50">
@@ -4909,7 +5385,7 @@ export default function App() {
                 </div>
 
                 <select className="border p-2 rounded focus:ring-2 focus:ring-blue-500" value={historyFilter.type} onChange={e => setHistoryFilter({...historyFilter, type: e.target.value})}>
-                    <option value="All">전체 구분</option><option value="IN">반입</option><option value="OUT">반출</option>
+                    <option value="All">전체 구분</option><option value="IN">반입</option><option value="OUT">반출</option><option value="MOVE">선반 이동</option><option value="ADJUST">재고 보정</option>
                 </select>
                 <select className="border p-2 rounded focus:ring-2 focus:ring-blue-500" value={historyFilter.storage} onChange={e => setHistoryFilter({...historyFilter, storage: e.target.value})}>
                     <option value="All">전체 저장소</option>
@@ -4918,7 +5394,7 @@ export default function App() {
                 <div className="ml-auto w-full md:w-auto">
                     <div className="flex gap-2 flex-wrap w-full md:w-auto">
                     <button onClick={() => {
-                        const csvHeader = "일자,구분,저장소,선반,실험실,물질명,CAS No.,성상,수량,제조사\n";
+                        const csvHeader = "일자,구분,저장소,선반,실험실,물질명,CAS No.,성상,수량,단위,제조사,사유\n";
                         const csvData = filteredHistory.map(h => {
                             const chemInfo = chemicalInfoMap.get(String(h.chemicalName || '')) || {};
                             const casNo = h.cas && h.cas !== '-' ? h.cas : (chemInfo.cas || '-');
@@ -4926,7 +5402,7 @@ export default function App() {
                             const shelfInfo = h.shelf || '미지정';
                             return [
                                 csvEscapeText(h.actionDate),
-                                csvEscapeText(h.type==='IN'?'반입':'반출'),
+                                csvEscapeText(getHistoryTypeMeta(h.type).label),
                                 csvEscapeText(h.storage),
                                 csvEscapeText(shelfInfo),
                                 csvEscapeText(h.labName),
@@ -4934,7 +5410,9 @@ export default function App() {
                                 csvEscapeExcelText(casNo),
                                 csvEscapeText(chemType),
                                 csvEscapeNumber(h.amount),
-                                csvEscapeText(h.manufacturer)
+                                csvEscapeText(h.unit || 'L'),
+                                csvEscapeText(getManufacturerName(h.manufacturer) || '-'),
+                                csvEscapeText(h.reason || '-')
                             ].join(',');
                         }).join("\n");
                         downloadCSV(csvHeader + csvData, `history_${historyFilter.startDate || 'all'}_${historyFilter.endDate || 'all'}.csv`);
@@ -4950,16 +5428,17 @@ export default function App() {
                             const esc = v => String(v||'-').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
                             return `<tr>
                                 <td>${esc(h.actionDate)}</td>
-                                <td>${esc(h.type==='IN'?'반입':'반출')}</td>
+                                <td>${esc(getHistoryTypeMeta(h.type).label)}</td>
                                 <td>${esc(h.storage)}</td>
                                 <td>${esc(shelfInfo)}</td>
                                 <td>${esc(h.labName)}</td>
                                 <td>${esc(h.chemicalName)}</td>
                                 <td>${esc(casNo)}</td>
                                 <td>${esc(chemType)}</td>
-                                <td>${esc(h.amount)}</td>
+                                <td>${esc(formatQty(h.amount))}</td>
                                 <td>${esc(h.unit)}</td>
-                                <td>${esc(h.manufacturer||'-')}</td>
+                                <td>${esc(getManufacturerName(h.manufacturer)||'-')}</td>
+                                <td>${esc(h.reason||'-')}</td>
                             </tr>`;
                         }).join('');
                         const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/>
@@ -4970,7 +5449,7 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
 <table><thead><tr>
 <th>처리일자</th><th>구분</th><th>저장소</th><th>선반</th>
 <th>실험실</th><th>물질명</th><th>CAS No.</th><th>성상</th>
-<th>수량</th><th>단위</th><th>제조사</th>
+<th>수량</th><th>단위</th><th>제조사</th><th>사유</th>
 </tr></thead><tbody>${rows}</tbody></table></body></html>`;
                         const blob = new Blob([html], {type:'text/html;charset=utf-8'});
                         const url = URL.createObjectURL(blob);
@@ -5001,14 +5480,14 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                                     </div>
                                     <div className="text-xs text-slate-500 mt-1">{h.storage} · {h.labName}</div>
                                 </div>
-                                <span className={`px-2 py-1 rounded text-xs font-bold ${h.type === 'IN' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{h.type === 'IN' ? '반입' : '반출'}</span>
+                                <TypeBadge type={h.type} />
                             </div>
                             <div className="grid grid-cols-2 gap-2 text-sm">
                                 <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">처리일자</div><div className="text-slate-700">{h.actionDate}</div></div>
                                 <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">선반</div><div className="font-bold text-blue-700">{shelfInfo}</div></div>
                                 <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">CAS / 성상</div><div className="text-xs text-slate-600">{casNo}<br />{chemType}</div></div>
-                                <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">수량</div><div className="font-bold text-blue-700">{h.amount}{h.unit}</div></div>
-                                <div className="rounded-lg bg-slate-50 p-2 col-span-2"><div className="text-[11px] text-slate-400">제조사</div><div className="text-slate-600">{h.manufacturer || '-'}</div></div>
+                                <div className="rounded-lg bg-slate-50 p-2"><div className="text-[11px] text-slate-400">수량</div><div className="font-bold text-blue-700">{historyAmountText(h)}</div></div>
+                                <div className="rounded-lg bg-slate-50 p-2 col-span-2"><div className="text-[11px] text-slate-400">제조사{h.reason ? ' / 사유' : ''}</div><div className="text-slate-600">{getManufacturerName(h.manufacturer) || '-'}{h.reason ? ` · ${h.reason}` : ''}</div></div>
                             </div>
                         </div>
                     );
@@ -5040,7 +5519,7 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                             return (
                                 <tr key={h.id} className="hover:bg-slate-50">
                                     <td className="p-3 text-slate-600">{h.actionDate}</td>
-                                    <td className="p-3"><span className={`px-2 py-1 rounded text-xs font-bold ${h.type === 'IN' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{h.type === 'IN' ? '반입' : '반출'}</span></td>
+                                    <td className="p-3"><TypeBadge type={h.type} /></td>
                                     <td className="p-3 font-medium text-slate-800">{h.storage}</td>
                                     <td className="p-3 text-slate-600">{h.labName}</td>
                                     <td className="p-3">
@@ -5053,9 +5532,10 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                                             <span className="bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200">CAS: {casNo}</span>
                                             <span className="bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200">{chemType}</span>
                                         </div>
+                                        {h.reason && <div className="mt-1 text-xs text-amber-700">사유: {h.reason}</div>}
                                     </td>
-                                    <td className="p-3 text-right font-bold text-blue-600">{h.amount}{h.unit}</td>
-                                    <td className="p-3 text-slate-500">{h.manufacturer}</td>
+                                    <td className="p-3 text-right font-bold text-blue-600">{historyAmountText(h)}</td>
+                                    <td className="p-3 text-slate-500">{getManufacturerName(h.manufacturer)}</td>
                                 </tr>
                             );
                         })}
@@ -5100,10 +5580,10 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                             };
                             if (!labData.name) continue;
                             if (isDemoMode) { setLabs(prev => [...prev, { id: String(Date.now() + count), ...labData }]); }
-                            else { try { await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'labs'), labData); } catch(err) { console.error(err); } }
+                            else { try { await addDoc(colRef('labs'), labData); } catch(err) { console.error(err); } }
                             count++;
                           }
-                          if (!isDemoMode) await loadStaticReferenceData({ force: true });
+                          if (!isDemoMode) { await bumpMasterVersion(); await loadStaticReferenceData({ force: true }); }
                           showAlert("완료", `실험실 ${count}건이 업로드되었습니다.`);
                         } catch(err) { showAlert("오류", "파일 읽기 실패: " + err.message); }
                         e.target.value = '';
@@ -5141,21 +5621,22 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                         try {
                           const rows = await parseFileToRows(file);
                           let count = 0;
-                          const validTypes = Object.keys(DESIGNATED_QTY);
                           for (const parts of rows) {
+                            // ✅ 모르는 성상은 '1석유류(비)'로 넣지 않고 '미지정'으로 등록 → 나중에 확인 가능
+                            const rawType = normalizeChemicalType(String(parts[2] || '').trim());
                             const chemData = { 
                               cas: String(parts[0] || '-').trim() || '-', 
                               name: String(parts[1] || '').trim(), 
-                              type: validTypes.includes(String(parts[2] || '').trim()) ? String(parts[2]).trim() : '1석유류(비)'
+                              type: CHEM_TYPE_OPTIONS.includes(rawType) ? rawType : '미지정'
                             };
                             if (!chemData.name) continue;
                             const duplicate = chemicals.find(c => c.name === chemData.name);
                             if (duplicate) continue;
                             if (isDemoMode) { setChemicals(prev => [...prev, { id: String(Date.now() + count), ...chemData }]); }
-                            else { try { await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'chemicals'), chemData); } catch(err) { console.error(err); } }
+                            else { try { await addDoc(colRef('chemicals'), chemData); } catch(err) { console.error(err); } }
                             count++;
                           }
-                          if (!isDemoMode) await loadStaticReferenceData({ force: true });
+                          if (!isDemoMode) { await bumpMasterVersion(); await loadStaticReferenceData({ force: true }); }
                           showAlert("완료", `위험물 ${count}건이 업로드되었습니다.`);
                         } catch(err) { showAlert("오류", "파일 읽기 실패: " + err.message); }
                         e.target.value = '';
@@ -5211,7 +5692,7 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                                     count++;
                                   } else {
                                     try {
-                                      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'manufacturers'), { name });
+                                      await addDoc(colRef('manufacturers'), { name });
                                       count++;
                                     } catch(err) {
                                       // ✅ 오류 무시 대신 실패 카운트
@@ -5220,7 +5701,7 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                                     }
                                   }
                                 }
-                                if (!isDemoMode) await loadStaticReferenceData({ force: true });
+                                if (!isDemoMode) { await bumpMasterVersion(); await loadStaticReferenceData({ force: true }); }
                                 if (failCount > 0) {
                                   showAlert("완료 (일부 실패)", `제조사 ${count}건 업로드 완료, ${failCount}건 실패`);
                                 } else {
@@ -5265,7 +5746,7 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                                   <div>
                                       <label className="block text-sm font-medium text-slate-700 mb-1">성상 (분류)</label>
                                       <select className="w-full border p-2 rounded focus:ring-2 focus:ring-blue-500" value={newChemData.type} onChange={e=>setNewChemData({...newChemData, type:e.target.value})}>
-                                          {['1석유류(비)', '1석유류(수)', '알코올류', '2석유류(비)', '2석유류(수)', '3석유류(비)', '3석유류(수)', '4석유류', '동식물유', '특수인화물', '산화성액체', '유독물질', '해당없음'].map(s=><option key={s} value={s}>{s}</option>)}
+                                          {CHEM_TYPE_OPTIONS.filter(t => t !== '미지정').map(t=><option key={t} value={t}>{t}</option>)}
                                       </select>
                                   </div>
                               </>
@@ -5291,20 +5772,26 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
       {renderInvEditModal()}
       {renderInventoryRecordEditModal()}
       {renderInventoryAdjustModal()}
+      {renderShelfMoveModal()}
       {renderSubmittingOverlay()}
       {!currentUser ? renderLoginScreen() : (
           <>
              {renderSidebar()}
              <div className="flex-1 flex flex-col overflow-hidden h-screen w-full">
-                 <header className="md:hidden bg-white border-b p-4 flex justify-between items-center sticky top-0 z-20 shadow-sm">
-                     <h1 className="font-bold text-lg text-slate-800 flex items-center gap-2">
-                        {currentUser === 'admin' ? <Settings size={20} className="text-blue-600"/> : <ShieldAlert size={20} className="text-orange-600"/>} 
-                        위험물 관리
-                     </h1>
-                     <button onClick={() => setIsMobileMenuOpen(true)} className="p-2 bg-slate-100 rounded-lg text-slate-600 hover:bg-slate-200 transition">
-                         <Menu size={24} />
+                 <header className="md:hidden bg-white border-b px-4 py-3 flex justify-between items-center sticky top-0 z-20 shadow-sm">
+                     <div className="min-w-0">
+                        <h1 className="font-bold text-base text-slate-800 truncate">{PAGE_TITLES[activeTab] || '위험물 관리'}</h1>
+                        <div className="flex items-center gap-1.5 text-[11px] text-slate-400"><span className={`w-1.5 h-1.5 rounded-full ${syncStatus.dot}`}></span>{currentUser === 'admin' ? '관리자' : '실험실 사용자'} · {syncStatus.label}</div>
+                     </div>
+                     <button onClick={() => setIsMobileMenuOpen(true)} className="p-2 bg-slate-100 rounded-lg text-slate-600 hover:bg-slate-200 transition" aria-label="메뉴 열기">
+                         <Menu size={22} />
                      </button>
                  </header>
+                 {isDemoMode && (
+                     <div className="bg-orange-500 text-white text-xs font-bold px-4 py-2 flex items-center gap-2">
+                         <WifiOff size={14} className="flex-shrink-0" /> 데모 모드: 서버에 연결되지 않아 지금 입력하는 내용은 저장되지 않습니다. 인터넷 연결을 확인한 뒤 새로고침해주세요.
+                     </div>
+                 )}
                  
                  <main className="flex-1 overflow-y-auto p-4 md:p-8 w-full">
                     {activeTab === 'dashboard' && renderDashboardScreen()}
@@ -5313,7 +5800,6 @@ th{background:#f1f5f9;font-weight:bold;}</style></head><body>
                     {activeTab === 'request' && renderRequestFormScreen()}
                     {activeTab === 'admin_inventory' && renderAdminInventoryScreen()}
                     {activeTab === 'public_status' && renderStorageStatusScreen()}
-                    {currentUser !== 'admin' && activeTab === 'safety_status' && renderSafetyStatusScreen()}
                     {activeTab === 'my_requests' && renderMyRequestsScreen()}
                     {activeTab === 'history' && renderHistoryScreen()}
                     {activeTab === 'masterData' && renderMasterDataScreen()}
